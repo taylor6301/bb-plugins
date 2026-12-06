@@ -15,16 +15,14 @@ interface ChunkResult {
 }
 
 /**
- * Microsoft's speech service sometimes allows a client only one connection at
- * a time: while one chunk streams, any other connection is closed at once (code
- * 1006, no audio). Seen on 2026-12-06 from the Mac running bb, never from
- * brain. Table-heavy messages make long chunks that take up to a minute to
- * stream, long enough for a waiting chunk to use up all its retries. So chunks
- * are synthesized one at a time, the next one to be played first, with patient
- * retries for refusals that still happen; buffered audio keeps playing.
+ * Refusals (close code 1006 before any audio) come from one of the service's
+ * front-end addresses at a time; synth.ts moves to another after each one, so
+ * a retry is likely to succeed. Retries still back off in case the service as
+ * a whole is struggling, and only two chunks are fetched at once, the next to
+ * be played first, so buffered audio keeps playing meanwhile.
  */
 export const MAX_ATTEMPTS = 6;
-const MAX_CONNECTIONS = 1;
+const MAX_CONNECTIONS = 2;
 /** Wait before attempt n (n >= 2): 1, 2, 4, 8, 8 seconds, plus up to 30% jitter. */
 export function retryDelay(attempt: number, random: () => number = Math.random): number {
   const base = 1000 * Math.min(8, 2 ** (attempt - 2));
@@ -143,6 +141,8 @@ export class AudioJob {
         release();
       }
     }
+    // The text goes in the log, not the error: it tells a content-dependent refusal from a flaky service.
+    this.warn(`chunk ${index + 1} gave up; its text begins: ${JSON.stringify(text.slice(0, 80))}`);
     throw new Error(`Audio chunk ${index + 1} failed after ${MAX_ATTEMPTS} attempts: ${String(last)}`);
   }
 

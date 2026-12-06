@@ -2,6 +2,7 @@ import { EventEmitter } from "node:events";
 import { afterEach, describe, expect, it, vi } from "vitest";
 
 const control = vi.hoisted(() => ({ mode: "complete", sockets: [] as EventEmitter[] }));
+vi.mock("node:dns", () => ({ default: { promises: { resolve4: async () => [] } } }));
 vi.mock("ws", () => ({ default: class extends EventEmitter {
   constructor() { super(); control.sockets.push(this); queueMicrotask(() => { if (control.mode !== "connecting") this.emit("open"); }); }
   send(message: string) {

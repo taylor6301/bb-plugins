@@ -31,8 +31,10 @@
 // while this is not.
 // ---------------------------------------------------------------------------
 import { randomBytes, randomUUID } from "node:crypto";
+import dns from "node:dns";
 import WebSocket from "ws";
 import { gecV2 } from "./gec";
+import { AddressPicker, pinnedLookup } from "./endpoints";
 
 /** Published client token shared by every Read Aloud client. */
 const TRUSTED_CLIENT_TOKEN = "6A5AA1D4EAFF4E9FB37E23D68491D6F4";
@@ -44,7 +46,27 @@ export const DEFAULT_CLIENT_VERSION = "143.0.3650.75";
  * and there is no upper bound to trip over.
  */
 const ESCALATION_STEPS = [20, 60, 150];
-const BASE = "speech.platform.bing.com/consumer/speech/synthesize/readaloud";
+const HOST = "speech.platform.bing.com";
+const BASE = `${HOST}/consumer/speech/synthesize/readaloud`;
+
+/**
+ * The service's front-end addresses, resolved directly so a refused one can
+ * be avoided (see endpoints.ts). Empty when resolution fails, which leaves
+ * the choice to the operating system as before.
+ */
+const picker = new AddressPicker();
+let resolved: { addresses: string[]; until: number } | null = null;
+async function frontEnds(): Promise<string[]> {
+  if (resolved !== null && resolved.until > Date.now()) return resolved.addresses;
+  let addresses: string[] = [];
+  try {
+    addresses = await dns.promises.resolve4(HOST);
+  } catch {
+    addresses = [];
+  }
+  resolved = { addresses, until: Date.now() + 5 * 60_000 };
+  return addresses;
+}
 
 export const DEFAULT_OUTPUT_FORMAT = "audio-24khz-48kbitrate-mono-mp3";
 /** Bytes per second of the default format, for duration math. */
@@ -152,13 +174,16 @@ function localeOf(voice: string): string {
 }
 
 /** Resolves once the socket is open, rejects if the handshake is refused. */
-function openSocket(version: string, signal?: AbortSignal): Promise<WebSocket> {
+function openSocket(version: string, address: string | null, signal?: AbortSignal): Promise<WebSocket> {
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const url =
       `wss://${BASE}/edge/v1?TrustedClientToken=${TRUSTED_CLIENT_TOKEN}` +
       `&${authQuery(version)}&ConnectionId=${randomUUID().replace(/-/g, "")}`;
-    const socket = new WebSocket(url, { headers: handshakeHeaders(version) });
+    const socket = new WebSocket(url, {
+      headers: handshakeHeaders(version),
+      lookup: address === null ? undefined : pinnedLookup(address),
+    });
     socket.binaryType = "nodebuffer";
     const cleanup = () => {
       socket.off("open", onOpen);
@@ -189,26 +214,29 @@ function openSocket(version: string, signal?: AbortSignal): Promise<WebSocket> {
  * Opens a socket, escalating the client version if the handshake is refused,
  * and remembers whichever version worked.
  */
-async function connect(signal?: AbortSignal): Promise<WebSocket> {
+async function connect(signal?: AbortSignal): Promise<{ socket: WebSocket; address: string | null }> {
   const candidates = candidateVersions();
+  const address = picker.pick(await frontEnds());
   let last: Error | null = null;
   for (const version of candidates) {
     try {
-      const socket = await openSocket(version, signal);
+      const socket = await openSocket(version, address, signal);
       if (version !== learnedVersion) {
         learnedVersion = version;
         // Only worth persisting when it differs from the shipped default.
         if (version !== DEFAULT_CLIENT_VERSION) onVersionLearned?.(version);
       }
-      return socket;
+      return { socket, address };
     } catch (cause) {
       signal?.throwIfAborted();
       last = cause instanceof Error ? cause : new Error(String(cause));
     }
   }
+  if (address !== null) picker.refused(address);
   throw new Error(
     `handshake refused for client versions ${candidates.join(", ")}` +
-      (last === null ? "" : ` (${last.message})`),
+      (last === null ? "" : ` (${last.message})`) +
+      (address === null ? "" : ` via ${address}`),
   );
 }
 
@@ -275,7 +303,7 @@ export async function* synthesize(
   const metadata = onBoundary === undefined ? "false" : "true";
   if (text.trim() === "") return;
 
-  const socket = await connect(signal);
+  const { socket, address } = await connect(signal);
   if (signal?.aborted === true) {
     socket.close();
     signal.throwIfAborted();
@@ -346,7 +374,9 @@ export async function* synthesize(
   });
   socket.on("close", (code: number, reason: Buffer) => {
     if (!completed && failure.current === null) {
-      failure.current = new Error(`Speech connection closed (${code}: ${reason.toString()}) before turn.end`);
+      failure.current = new Error(
+        `Speech connection closed (${code}: ${reason.toString()}) before turn.end` + (address === null ? "" : ` via ${address}`),
+      );
     }
     done.current = true;
     notify();
@@ -402,9 +432,13 @@ export async function* synthesize(
       if (chunk !== undefined) yield chunk;
     }
     if (failure.current !== null) {
+      // A refusal (closed before any audio, not our own abort) marks the
+      // address so the retry goes elsewhere.
+      if (address !== null && audioBytes === 0 && signal?.aborted !== true) picker.refused(address);
       throw failure.current;
     }
     if (audioBytes === 0) throw new Error("Speech completed with no audio");
+    if (address !== null) picker.worked(address);
   } finally {
     signal?.removeEventListener("abort", abort);
     try {

@@ -39,7 +39,7 @@ describe("verified audio chunks", () => {
     expect([2, 3, 4, 5, 6].map((attempt) => retryDelay(attempt, () => 0))).toEqual([1000, 2000, 4000, 8000, 8000]);
     expect(retryDelay(2, () => 1)).toBe(1300);
   });
-  it("synthesizes one chunk at a time, the earliest waiting chunk first", async () => {
+  it("fetches at most two chunks at once, the earliest waiting chunk first", async () => {
     let open = 0;
     let peak = 0;
     const order: string[] = [];
@@ -53,8 +53,9 @@ describe("verified audio chunks", () => {
     }, vi.fn());
     // Asked for out of order, as the timing and audio routes can be.
     await Promise.all([0, 3, 2, 1].map((index) => job.chunk(index)));
-    expect(peak).toBe(1);
-    expect(order).toEqual(["One", "Two", "Three", "Four"]);
+    expect(peak).toBe(2);
+    // The first two start at once; the waiting ones then go in reading order.
+    expect(order.slice(2)).toEqual(["Two", "Three"]);
   });
   it("aborts pending synthesis when the read is released", async () => {
     const job = new AudioJob(["Words"], async function* (_text, signal) {
