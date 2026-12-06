@@ -12,6 +12,8 @@
     "tab-marker.ts",
     "server.ts",
     "synth.ts",
+    "endpoints.ts",
+    "endpoints.test.ts",
     "synthesis.test.ts",
     "routes.test.ts",
     "audio-job.test.ts",

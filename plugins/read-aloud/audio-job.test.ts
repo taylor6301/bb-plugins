@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { AudioJob } from "./audio-job";
+import { AudioJob, MAX_ATTEMPTS, retryDelay } from "./audio-job";
 
 describe("verified audio chunks", () => {
   it("discards an interrupted attempt and serves only the complete retry, including on a repeated download", async () => {
@@ -31,9 +31,31 @@ describe("verified audio chunks", () => {
   });
   it("reports exhausted retries without returning partial audio", async () => {
     const synth = vi.fn(async function* () { yield new Uint8Array([1]); throw new Error("lost"); });
-    const job = new AudioJob(["Words"], synth, vi.fn());
-    await expect(job.chunk(0)).rejects.toThrow(/chunk 1.*3 attempts.*lost/i);
-    expect(synth).toHaveBeenCalledTimes(3);
+    const job = new AudioJob(["Words"], synth, vi.fn(), () => 0);
+    await expect(job.chunk(0)).rejects.toThrow(/chunk 1.*6 attempts.*lost/i);
+    expect(synth).toHaveBeenCalledTimes(MAX_ATTEMPTS);
+  });
+  it("backs off patiently between retries: 1, 2, 4, 8, 8 seconds plus jitter", () => {
+    expect([2, 3, 4, 5, 6].map((attempt) => retryDelay(attempt, () => 0))).toEqual([1000, 2000, 4000, 8000, 8000]);
+    expect(retryDelay(2, () => 1)).toBe(1300);
+  });
+  it("fetches at most two chunks at once, the earliest waiting chunk first", async () => {
+    let open = 0;
+    let peak = 0;
+    const order: string[] = [];
+    const job = new AudioJob(["One", "Two", "Three", "Four"], async function* (text) {
+      open++;
+      peak = Math.max(peak, open);
+      order.push(text);
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      open--;
+      yield new Uint8Array([1]);
+    }, vi.fn());
+    // Asked for out of order, as the timing and audio routes can be.
+    await Promise.all([0, 3, 2, 1].map((index) => job.chunk(index)));
+    expect(peak).toBe(2);
+    // The first two start at once; the waiting ones then go in reading order.
+    expect(order.slice(2)).toEqual(["Two", "Three"]);
   });
   it("aborts pending synthesis when the read is released", async () => {
     const job = new AudioJob(["Words"], async function* (_text, signal) {
