@@ -193,8 +193,10 @@ function ensureAudio(): HTMLAudioElement {
   // "waiting" also fires before the first frame and right after a seek.
   const onStarved = () => {
     if (element.getAttribute("src") === null) return;
-    // A seek into audio we already hold fires "waiting" too; that is not starving.
-    if (element.seeking && bufferedAhead(element) > 0.5) return;
+    // Only starving if the audio really has run out. "stalled" fires on long
+    // MediaSource streams with plenty buffered, and a seek into audio we already
+    // hold fires "waiting"; pausing for either is what stopped long reads.
+    if (bufferedAhead(element) > 0.5) return;
     if (!downloadComplete && getState().status === "playing") {
       automaticallyBuffering = true;
       element.pause();
@@ -292,6 +294,19 @@ function releaseJob(id: string): void {
     .catch((cause: unknown) => { console.warn("Could not release audio read; the server will expire it.", cause); });
 }
 
+/**
+ * play() rejects with AbortError when a pause() lands before it starts, which
+ * is our own starvation pause racing a resume, not a broken stream. The
+ * buffering path resumes on the next append, so only real failures stop a read.
+ */
+function isInterruptedPlay(cause: unknown): boolean {
+  return cause instanceof DOMException && cause.name === "AbortError";
+}
+function failUnlessInterrupted(cause: unknown): void {
+  if (isInterruptedPlay(cause) && automaticallyBuffering) return;
+  failPlayback(cause);
+}
+
 function failPlayback(cause: unknown): void {
   playbackFailed = true;
   if (activeJob !== null) { releaseJob(activeJob); activeJob = null; }
@@ -354,7 +369,7 @@ async function feedViaMediaSource(
     if (!started && (enough() || downloadComplete)) { started = true; release(); }
     if (automaticallyBuffering && (enough() || downloadComplete)) {
       automaticallyBuffering = false;
-      void element.play().catch(failPlayback);
+      void element.play().catch(failUnlessInterrupted);
     }
   };
   void (async () => {
@@ -544,6 +559,7 @@ async function speak(input: {
     await element.play();
   } catch (cause) {
     if (mine !== generation) return;
+    if (isInterruptedPlay(cause) && automaticallyBuffering) return;
     failPlayback(cause);
   }
 }
