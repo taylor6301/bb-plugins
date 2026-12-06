@@ -212,12 +212,54 @@ async function connect(signal?: AbortSignal): Promise<WebSocket> {
   );
 }
 
+/**
+ * A word or sentence the service reports as spoken, timed against the start
+ * of this request's audio. The service measures in 100ns ticks; these are
+ * seconds. `text` is the span of the input as written ("£2,000", "wasn't").
+ */
+export interface SpeechBoundary {
+  kind: "word" | "sentence";
+  text: string;
+  offset: number;
+  duration: number;
+}
+
 export interface SynthesisOptions {
   text: string;
   voice: string;
   /** Prosody rate, e.g. "+8%". Empty means the voice's natural pace. */
   rate?: string;
   signal?: AbortSignal;
+  /** Asking for boundaries turns on the service's word and sentence metadata. */
+  onBoundary?: (boundary: SpeechBoundary) => void;
+}
+
+const TICKS_PER_SECOND = 10_000_000;
+
+/** Parses one `Path:audio.metadata` text frame. Unknown shapes yield nothing. */
+export function parseBoundaries(frame: string): SpeechBoundary[] {
+  const split = frame.indexOf("\r\n\r\n");
+  if (split < 0) return [];
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame.slice(split + 4));
+  } catch {
+    return [];
+  }
+  const items = (parsed as { Metadata?: unknown } | null)?.Metadata;
+  if (!Array.isArray(items)) return [];
+  const boundaries: SpeechBoundary[] = [];
+  for (const item of items as Array<Record<string, unknown>>) {
+    const type = item["Type"];
+    const kind = type === "WordBoundary" ? "word" : type === "SentenceBoundary" ? "sentence" : null;
+    const data = item["Data"] as { Offset?: unknown; Duration?: unknown; text?: { Text?: unknown } } | undefined;
+    if (kind === null || data === undefined) continue;
+    const { Offset: offset, Duration: duration } = data;
+    const text = data.text?.Text;
+    if (typeof offset !== "number" || typeof duration !== "number" || typeof text !== "string") continue;
+    boundaries.push({ kind, text, offset: offset / TICKS_PER_SECOND, duration: duration / TICKS_PER_SECOND });
+  }
+  return boundaries;
 }
 
 /**
@@ -229,7 +271,8 @@ export interface SynthesisOptions {
 export async function* synthesize(
   options: SynthesisOptions,
 ): AsyncGenerator<Uint8Array> {
-  const { text, voice, rate = "", signal } = options;
+  const { text, voice, rate = "", signal, onBoundary } = options;
+  const metadata = onBoundary === undefined ? "false" : "true";
   if (text.trim() === "") return;
 
   const socket = await connect(signal);
@@ -278,8 +321,13 @@ export async function* synthesize(
       }
       return;
     }
-    // Text frames carry turn.start / response / turn.end.
-    if (data.toString("utf8").includes("Path:turn.end")) {
+    // Text frames carry turn.start / response / audio.metadata / turn.end.
+    const frame = data.toString("utf8");
+    if (onBoundary !== undefined && frame.includes("Path:audio.metadata")) {
+      for (const boundary of parseBoundaries(frame)) onBoundary(boundary);
+      return;
+    }
+    if (frame.includes("Path:turn.end")) {
       completed = true;
       done.current = true;
       try {
@@ -314,8 +362,8 @@ export async function* synthesize(
           synthesis: {
             audio: {
               metadataoptions: {
-                sentenceBoundaryEnabled: "false",
-                wordBoundaryEnabled: "false",
+                sentenceBoundaryEnabled: metadata,
+                wordBoundaryEnabled: metadata,
               },
               outputFormat: DEFAULT_OUTPUT_FORMAT,
             },
