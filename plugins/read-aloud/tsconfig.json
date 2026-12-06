@@ -18,6 +18,8 @@
     "synth.test.ts",
     "gec.ts",
     "gec.test.ts",
+    "karaoke.ts",
+    "karaoke.test.ts",
     "server.test.ts",
     "app.tsx",
     "components",

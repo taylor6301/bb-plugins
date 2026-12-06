@@ -11,7 +11,8 @@
 // and hence the module-level store below — `run` fires outside React and has to
 // reach the overlay, which may mount, unmount, and remount underneath it.
 import { downloadChunks } from "./download";
-import { useEffect } from "react";
+import { buildTiming, locate, sameCursor, segments, type Boundary, type ChunkTiming, type Cursor } from "./karaoke";
+import { memo, useEffect, useLayoutEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
 import {
@@ -37,6 +38,10 @@ const PREBUFFER_SECONDS = 15;
  * device, which is what "remember my speed" actually means here.
  */
 const RATE_KEY = "bb-read-aloud.playbackRate";
+/** Whether the reading card with word highlighting is shown, per device. */
+const SHOW_TEXT_KEY = "bb-read-aloud.showText";
+/** Bytes per second of the service's 48 kbit/s MP3, for the no-MediaSource path. */
+const MP3_BYTES_PER_SECOND = 6000;
 const RATE_PRESETS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
 
 function loadRate(): number {
@@ -50,6 +55,21 @@ function loadRate(): number {
   }
   return 1;
 }
+function loadShowText(): boolean {
+  try {
+    return localStorage.getItem(SHOW_TEXT_KEY) !== "0";
+  } catch {
+    return true;
+  }
+}
+function saveShowText(show: boolean): void {
+  try {
+    localStorage.setItem(SHOW_TEXT_KEY, show ? "1" : "0");
+  } catch {
+    // Best-effort, like the speed.
+  }
+}
+
 function saveRate(rate: number): void {
   try {
     localStorage.setItem(RATE_KEY, String(rate));
@@ -80,17 +100,30 @@ interface PlayerState {
   error: string | null;
   position: number;
   rate: number;
+  /** The speakable text of each chunk, in reading order. */
+  texts: string[];
+  /** Where each chunk starts in the audio, in seconds; null until it is queued. */
+  starts: (number | null)[];
+  /** Each chunk's words placed in its text; null until its timings arrive. */
+  timings: (ChunkTiming | null)[];
+  /** The chunk, word and sentence being spoken. */
+  cursor: Cursor | null;
+  showText: boolean;
 }
 
-const IDLE: Omit<PlayerState, "rate"> = {
+const IDLE: Omit<PlayerState, "rate" | "showText"> = {
   status: "idle",
   threadId: null,
   label: "",
   error: null,
   position: 0,
+  texts: [],
+  starts: [],
+  timings: [],
+  cursor: null,
 };
 
-let state: PlayerState = { ...IDLE, rate: 1 };
+let state: PlayerState = { ...IDLE, rate: 1, showText: true };
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void): () => void {
@@ -141,7 +174,9 @@ function ensureAudio(): HTMLAudioElement {
 
   element.addEventListener("playing", () => {
     if (!playbackFailed) setState({ status: "playing", error: null });
+    startTicker();
   });
+  element.addEventListener("seeked", updateCursor);
   element.addEventListener("pause", () => {
     // Clearing src to stop also fires "pause". Only a pause on a still-loaded
     // element is a real pause; otherwise stop() already set the state.
@@ -192,6 +227,56 @@ function canUseMediaSource(): boolean {
   );
 }
 
+/**
+ * Follows the playhead once per frame while audio plays, so the highlight moves
+ * with the voice rather than with timeupdate's quarter-second steps. The store
+ * only changes when the word does.
+ */
+let ticker: number | null = null;
+function updateCursor(): void {
+  const element = audio;
+  if (element === null || state.texts.length === 0) return;
+  const next = locate(element.currentTime, state.starts, state.timings);
+  if (!sameCursor(next, state.cursor)) setState({ cursor: next });
+}
+function startTicker(): void {
+  if (ticker !== null) return;
+  const tick = () => {
+    updateCursor();
+    const element = audio;
+    ticker = element !== null && !element.paused && !element.ended ? requestAnimationFrame(tick) : null;
+  };
+  ticker = requestAnimationFrame(tick);
+}
+function stopTicker(): void {
+  if (ticker !== null) cancelAnimationFrame(ticker);
+  ticker = null;
+}
+
+/** Records where chunk `index` begins in the audio, then fetches its word timings. */
+function chunkQueued(id: string, mine: number, index: number, start: number): void {
+  if (mine !== generation) return;
+  const starts = [...state.starts];
+  starts[index] = start;
+  setState({ starts });
+  updateCursor();
+  void (async () => {
+    try {
+      const response = await fetch(`${PLUGIN_ROUTE}/timing?id=${encodeURIComponent(id)}&index=${index}`);
+      if (!response.ok) return;
+      const { boundaries } = (await response.json()) as { boundaries?: Boundary[] };
+      const text = state.texts[index];
+      if (mine !== generation || text === undefined || !Array.isArray(boundaries)) return;
+      const timings = [...state.timings];
+      timings[index] = buildTiming(text, boundaries);
+      setState({ timings });
+      updateCursor();
+    } catch {
+      // Highlighting is extra: the audio plays on without it.
+    }
+  })();
+}
+
 function releaseJob(id: string): void {
   void fetch(`${PLUGIN_ROUTE}/job?id=${encodeURIComponent(id)}`, { method: "DELETE", headers: { "Content-Type": "application/json" }, body: "{}", keepalive: true })
     .then(response => {
@@ -220,6 +305,7 @@ function bufferedAhead(element: HTMLAudioElement): number {
 
 async function feedViaMediaSource(
   element: HTMLAudioElement, chunks: AsyncIterable<Uint8Array>, signal: AbortSignal,
+  onQueued: (index: number, start: number) => void,
 ): Promise<void> {
   const mediaSource = new MediaSource();
   objectUrl = URL.createObjectURL(mediaSource);
@@ -266,9 +352,14 @@ async function feedViaMediaSource(
   };
   void (async () => {
     try {
+      let index = 0;
       for await (const bytes of chunks) {
         signal.throwIfAborted();
+        // MP3 appends in sequence mode, so a chunk starts where the buffer ended.
+        const start = buffer.buffered.length > 0 ? buffer.buffered.end(buffer.buffered.length - 1) : 0;
         await appended(bytes);
+        onQueued(index, start);
+        index += 1;
         considerPlayback();
       }
       signal.throwIfAborted();
@@ -291,6 +382,7 @@ function stop(): void {
     activeJob = null;
   }
   lastRenderedSecond = -1;
+  stopTicker();
   inFlight?.abort();
   inFlight = null;
   const element = audio;
@@ -306,7 +398,7 @@ function stop(): void {
   downloadComplete = false;
   automaticallyBuffering = false;
   playbackFailed = false;
-  state = { ...IDLE, rate: state.rate };
+  state = { ...IDLE, rate: state.rate, showText: state.showText };
   emit();
 }
 
@@ -349,9 +441,23 @@ function seekBy(delta: number): void {
   try {
     element.currentTime = target;
     setState({ position: target });
+    updateCursor();
   } catch {
     // Some states reject a seek outright; leave playback untouched.
   }
+}
+
+/** Jumps to a word the user clicked, if its audio has arrived. */
+function seekToWord(chunk: number, word: number): void {
+  const start = state.starts[chunk];
+  const timed = state.timings[chunk]?.words[word];
+  if (audio === null || start === null || start === undefined || timed === undefined) return;
+  seekBy(start + timed.start - audio.currentTime);
+}
+
+function toggleText(): void {
+  saveShowText(!state.showText);
+  setState({ showText: !state.showText });
 }
 
 function cycleRate(): void {
@@ -391,12 +497,15 @@ async function speak(input: {
       };
       throw new Error(detail.error ?? `prepare failed (${response.status})`);
     }
-    const { id, chunks: count } = (await response.json()) as { id: string; chunks: number };
+    const { id, chunks: count, texts } = (await response.json()) as { id: string; chunks: number; texts?: string[] };
     if (mine !== generation) {
       releaseJob(id);
       return;
     }
     activeJob = id;
+    const chunkTexts = Array.isArray(texts) && texts.length === count ? texts : [];
+    setState({ texts: chunkTexts, starts: chunkTexts.map(() => null), timings: chunkTexts.map(() => null), cursor: null });
+    const onQueued = (index: number, start: number) => { chunkQueued(id, mine, index, start); };
 
     const element = ensureAudio();
     const controller = new AbortController();
@@ -404,11 +513,16 @@ async function speak(input: {
 
     const chunks = downloadChunks(PLUGIN_ROUTE, id, count, controller.signal);
     if (canUseMediaSource()) {
-      await feedViaMediaSource(element, chunks, controller.signal);
+      await feedViaMediaSource(element, chunks, controller.signal, onQueued);
     } else {
       // Engines without MP3 MediaSource get a complete, seekable file.
       const parts: BlobPart[] = [];
-      for await (const bytes of chunks) parts.push(bytes as Uint8Array<ArrayBuffer>);
+      let bytesSoFar = 0;
+      for await (const bytes of chunks) {
+        onQueued(parts.length, bytesSoFar / MP3_BYTES_PER_SECOND);
+        bytesSoFar += bytes.length;
+        parts.push(bytes as Uint8Array<ArrayBuffer>);
+      }
       controller.signal.throwIfAborted();
       objectUrl = URL.createObjectURL(new Blob(parts, { type: "audio/mpeg" }));
       element.src = objectUrl;
@@ -536,15 +650,142 @@ function TransportButton({
   );
 }
 
+/** Three text lines: the glyph for showing or hiding the reading card. */
+function TextGlyph() {
+  return (
+    <svg viewBox="0 0 24 24" className="size-4 max-md:pointer-coarse:size-5" fill="none" aria-hidden data-icon="read-aloud-text">
+      <path d="M4 6.5h16M4 12h16M4 17.5h10" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+    </svg>
+  );
+}
+
+/*
+ * Highlight colours come from bb's theme variables, so they follow light, dark
+ * and custom palettes. Inline styles rather than utility classes: the host only
+ * ships the utility classes it uses itself.
+ */
+const SENTENCE_STYLE = {
+  backgroundColor: "color-mix(in oklab, var(--primary) 14%, transparent)",
+  borderRadius: "3px",
+  boxDecorationBreak: "clone",
+  WebkitBoxDecorationBreak: "clone",
+} as const;
+const WORD_STYLE = {
+  backgroundColor: "var(--primary)",
+  color: "var(--primary-foreground)",
+  borderRadius: "3px",
+  boxShadow: "0 0 0 2px var(--primary)",
+} as const;
+
+/**
+ * One chunk of the reading card. Memoised so that only the chunk being spoken
+ * re-renders as the highlight moves: the others keep -1 for both indexes.
+ */
+const ChunkText = memo(function ChunkText({
+  index,
+  text,
+  timing,
+  activeWord,
+  activeSentence,
+}: {
+  index: number;
+  text: string;
+  timing: ChunkTiming | null;
+  activeWord: number;
+  activeSentence: number;
+}) {
+  return (
+    <span data-chunk={index}>
+      {segments(text, timing, activeSentence).map((run, at) => {
+        const isWord = run.word !== null;
+        const active = isWord && run.word === activeWord;
+        return (
+          <span
+            key={at}
+            data-active-word={active ? "" : undefined}
+            onClick={isWord ? () => { seekToWord(index, run.word ?? 0); } : undefined}
+            style={{
+              ...(run.inSentence ? SENTENCE_STYLE : null),
+              ...(active ? WORD_STYLE : null),
+              cursor: isWord ? "pointer" : undefined,
+            }}
+          >
+            {run.text}
+          </span>
+        );
+      })}{" "}
+    </span>
+  );
+});
+
+/**
+ * The text being read, with the sentence shaded and the word lit as the voice
+ * reaches them. Follows along by scrolling itself, never the page. Clicking a
+ * word jumps there once its audio has arrived.
+ */
+function ReadingCard({ player }: { player: PlayerState }) {
+  const scroller = useRef<HTMLDivElement | null>(null);
+  const { cursor } = player;
+
+  useLayoutEffect(() => {
+    const box = scroller.current;
+    if (box === null) return;
+    const target =
+      box.querySelector<HTMLElement>("[data-active-word]") ??
+      (cursor === null ? null : box.querySelector<HTMLElement>(`[data-chunk="${cursor.chunk}"]`));
+    if (target === null) return;
+    const top = target.offsetTop - box.offsetTop;
+    const bottom = top + target.offsetHeight;
+    const margin = 24;
+    if (top < box.scrollTop + margin || bottom > box.scrollTop + box.clientHeight - margin) {
+      box.scrollTo({ top: Math.max(0, top - box.clientHeight / 3), behavior: "smooth" });
+    }
+  }, [cursor]);
+
+  return (
+    <div
+      ref={scroller}
+      className="bg-popover text-popover-foreground border shadow-lg"
+      style={{
+        position: "relative",
+        width: "min(40rem, calc(100vw - 1.5rem))",
+        maxHeight: "38vh",
+        overflowY: "auto",
+        borderRadius: "14px",
+        padding: "14px 18px",
+        fontSize: "15px",
+        lineHeight: 1.75,
+        whiteSpace: "pre-wrap",
+        overflowWrap: "anywhere",
+        textAlign: "left",
+      }}
+      aria-label="Text being read"
+    >
+      {player.texts.map((text, index) => (
+        <ChunkText
+          key={index}
+          index={index}
+          text={text}
+          timing={player.timings[index] ?? null}
+          activeWord={cursor?.chunk === index ? cursor.word : -1}
+          activeSentence={cursor?.chunk === index ? cursor.sentence : -1}
+        />
+      ))}
+    </div>
+  );
+}
+
 /** The floating transport. Renders nothing unless audio is active. */
 function ReadAloudPlayer() {
   const player = useSyncExternalStore(subscribe, getState, getState);
   const { threadId } = useBbContext();
 
-  // Apply the stored speed once, before anything plays.
+  // Apply the stored speed and text preference once, before anything plays.
   useEffect(() => {
     const stored = loadRate();
     if (stored !== getState().rate) setState({ rate: stored });
+    const showText = loadShowText();
+    if (showText !== getState().showText) setState({ showText });
   }, []);
 
   // Auto-stop on navigating away from the thread being read.
@@ -572,6 +813,8 @@ function ReadAloudPlayer() {
   // Both waits show the spinner and the "Preparing" copy.
   const isBusy = isPreparing || player.status === "buffering";
 
+  const showCard = player.showText && !isError && player.texts.length > 0;
+
   return (
     <div
       className={cn(
@@ -580,6 +823,12 @@ function ReadAloudPlayer() {
         "bottom-[max(1rem,env(safe-area-inset-bottom))]",
         "max-md:bottom-[calc(env(safe-area-inset-bottom)+5rem)]",
         "max-w-[calc(100vw-1.5rem)]",
+      )}
+      style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "8px" }}
+    >
+    {showCard && <ReadingCard player={player} />}
+    <div
+      className={cn(
         "bg-popover text-popover-foreground flex items-center gap-0.5",
         "rounded-full border py-1.5 pr-1.5 pl-3 shadow-lg",
       )}
@@ -677,6 +926,13 @@ function ReadAloudPlayer() {
           >
             {player.rate}×
           </button>
+
+          <TransportButton
+            onClick={toggleText}
+            label={player.showText ? "Hide text" : "Show text with highlighting"}
+          >
+            <TextGlyph />
+          </TransportButton>
         </>
       )}
 
@@ -687,6 +943,7 @@ function ReadAloudPlayer() {
           aria-hidden
         />
       </TransportButton>
+    </div>
     </div>
   );
 }

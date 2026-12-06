@@ -404,12 +404,13 @@ export default async function plugin(bb: BbPluginApi) {
       const id = randomUUID();
       const { voice, rate } = await settings.get();
       const job = new AudioJob(chunkForSynthesis(text),
-        (text, signal) => synthesize({ text, voice, rate, signal }),
+        (text, signal, onBoundary) => synthesize({ text, voice, rate, signal, onBoundary }),
         (message) => { bb.log.warn(`read ${id}: ${message}`); });
       jobs.set(id, job);
       sweepJobs();
       bb.log.info(`read ${id}: prepared ${job.texts.length} chunks, ${text.length} characters`);
-      return context.json({ id, characters: text.length, chunks: job.texts.length });
+      // The texts let the player show what will be read before any audio lands.
+      return context.json({ id, characters: text.length, chunks: job.texts.length, texts: job.texts });
     },
     { auth: "local" },
   );
@@ -438,6 +439,25 @@ export default async function plugin(bb: BbPluginApi) {
       const error = cause instanceof Error ? cause.message : String(cause);
       bb.log.error(`read ${id}: ${error}`);
       return context.json({ error }, 502);
+    }
+  }, { auth: "local" });
+
+  // Word and sentence timings for one chunk, seconds from that chunk's start.
+  // Waits on the same synthesis as /chunk, so it costs nothing extra.
+  bb.http.route("GET", "/timing", async (context) => {
+    const id = context.req.query("id") ?? "";
+    const job = jobs.get(id);
+    if (job === undefined) return context.json({ error: "Read expired; start read aloud again." }, 404);
+    const raw = context.req.query("index");
+    const index = raw === undefined || raw === "" ? NaN : Number(raw);
+    if (!Number.isInteger(index) || index < 0 || index >= job.texts.length) {
+      return context.json({ error: "Invalid audio chunk index" }, 400);
+    }
+    try {
+      return context.json({ boundaries: await job.boundaries(index) });
+    } catch (cause) {
+      if (job.controller.signal.aborted) return context.json({ error: "Read cancelled" }, 410);
+      return context.json({ error: cause instanceof Error ? cause.message : String(cause) }, 502);
     }
   }, { auth: "local" });
 
