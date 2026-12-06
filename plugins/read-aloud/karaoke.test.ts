@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alignWords, buildTiming, locate, segments, sentenceRanges, type Boundary } from "./karaoke";
+import { alignTokens, alignWords, buildTiming, locate, segments, sentenceRanges, tokenAt, tokenize, type Boundary } from "./karaoke";
 import { parseBoundaries } from "./synth";
 
 const word = (text: string, offset: number, duration = 0.2): Boundary => ({ kind: "word", text, offset, duration });
@@ -58,5 +58,34 @@ describe("word highlighting", () => {
     expect(runs.filter((run) => run.inSentence).map((run) => run.text).join("")).toBe("Bye now.");
     expect(runs.find((run) => run.text === "Bye")?.word).toBe(2);
     expect(segments(text, null, -1)).toEqual([{ text, word: null, inSentence: false }]);
+  });
+});
+
+describe("in-chat placement", () => {
+  it("strips hugging punctuation but keeps money and contractions", () => {
+    expect(tokenize("Hello, (world)! It's £2,000.").map((token) => token.text)).toEqual(["Hello", "world", "It's", "£2,000"]);
+  });
+
+  it("places spoken words in formatted text, resyncing after a skipped code block", () => {
+    const visible = "Run this:\nconst x = run(this) + run(this);\nThen run this again, and done.".toLowerCase();
+    const spoken = tokenize("Run this. (typescript code block, 1 line) Then run this again, and done.");
+    const placed = alignTokens(visible, spoken);
+    const words = placed.map((range) => (range === null ? null : visible.slice(range.from, range.to)));
+    expect(words.slice(0, 2)).toEqual(["run", "this"]);
+    expect(words.slice(-6)).toEqual(["then", "run", "this", "again", "and", "done"]);
+    // "Then run this" lands after the code, not inside it.
+    expect(placed.at(-6)?.from).toBe(visible.indexOf("then run"));
+  });
+
+  it("finds the token at a character, or the next one", () => {
+    const tokens = tokenize("One two  three");
+    expect(tokenAt(tokens, 0)).toBe(0);
+    expect(tokenAt(tokens, 5)).toBe(1);
+    expect(tokenAt(tokens, 7)).toBe(2);
+    expect(tokenAt(tokens, 99)).toBe(-1);
+  });
+
+  it("leaves out the words the reader adds for code and tables", () => {
+    expect(tokenize("See (python code block, 3 lines) and Table, 2 rows. Name: Ava.").map((token) => token.text)).toEqual(["See", "and", "Name", "Ava"]);
   });
 });

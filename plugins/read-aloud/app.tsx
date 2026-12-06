@@ -12,6 +12,15 @@
 // reach the overlay, which may mount, unmount, and remount underneath it.
 import { downloadChunks } from "./download";
 import { buildTiming, locate, sameCursor, segments, type Boundary, type ChunkTiming, type Cursor } from "./karaoke";
+import {
+  ChatHighlighter,
+  clearChatHighlights,
+  findPressedMessage,
+  highlightSupported,
+  installHighlightStyle,
+  trackPresses,
+  type MessageTarget,
+} from "./chat-highlight";
 import { memo, useEffect, useLayoutEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
@@ -38,8 +47,16 @@ const PREBUFFER_SECONDS = 15;
  * device, which is what "remember my speed" actually means here.
  */
 const RATE_KEY = "bb-read-aloud.playbackRate";
-/** Whether the reading card with word highlighting is shown, per device. */
-const SHOW_TEXT_KEY = "bb-read-aloud.showText";
+/**
+ * Where the spoken word is highlighted, per device: in the chat message itself,
+ * in a card above the player, or nowhere. The old show/hide key is honoured.
+ */
+const HIGHLIGHT_KEY = "bb-read-aloud.highlight";
+const LEGACY_SHOW_TEXT_KEY = "bb-read-aloud.showText";
+type HighlightMode = "chat" | "card" | "off";
+const HIGHLIGHT_MODES: readonly HighlightMode[] = ["chat", "card", "off"];
+/** Below this share of spoken words found in the message, show the card instead. */
+const MIN_CHAT_COVERAGE = 0.6;
 /** Bytes per second of the service's 48 kbit/s MP3, for the no-MediaSource path. */
 const MP3_BYTES_PER_SECOND = 6000;
 const RATE_PRESETS = [0.75, 1, 1.25, 1.5, 1.75, 2] as const;
@@ -55,16 +72,19 @@ function loadRate(): number {
   }
   return 1;
 }
-function loadShowText(): boolean {
+function loadMode(): HighlightMode {
   try {
-    return localStorage.getItem(SHOW_TEXT_KEY) !== "0";
+    const stored = localStorage.getItem(HIGHLIGHT_KEY);
+    if (HIGHLIGHT_MODES.some((mode) => mode === stored)) return stored as HighlightMode;
+    if (localStorage.getItem(LEGACY_SHOW_TEXT_KEY) === "0") return "off";
   } catch {
-    return true;
+    // Fall through to the default.
   }
+  return "chat";
 }
-function saveShowText(show: boolean): void {
+function saveMode(mode: HighlightMode): void {
   try {
-    localStorage.setItem(SHOW_TEXT_KEY, show ? "1" : "0");
+    localStorage.setItem(HIGHLIGHT_KEY, mode);
   } catch {
     // Best-effort, like the speed.
   }
@@ -108,10 +128,12 @@ interface PlayerState {
   timings: (ChunkTiming | null)[];
   /** The chunk, word and sentence being spoken. */
   cursor: Cursor | null;
-  showText: boolean;
+  mode: HighlightMode;
+  /** True while the chat message itself carries the highlight. */
+  inChat: boolean;
 }
 
-const IDLE: Omit<PlayerState, "rate" | "showText"> = {
+const IDLE: Omit<PlayerState, "rate" | "mode"> = {
   status: "idle",
   threadId: null,
   label: "",
@@ -121,9 +143,33 @@ const IDLE: Omit<PlayerState, "rate" | "showText"> = {
   starts: [],
   timings: [],
   cursor: null,
+  inChat: false,
 };
 
-let state: PlayerState = { ...IDLE, rate: 1, showText: true };
+let state: PlayerState = { ...IDLE, rate: 1, mode: "chat" };
+
+/** The message the current read came from, and the highlighter painting it. */
+let readTarget: MessageTarget | null = null;
+let chat: ChatHighlighter | null = null;
+
+/** Starts or stops in-chat highlighting to match the mode and the read. */
+function syncChat(): void {
+  const wanted = state.mode === "chat" && readTarget !== null && state.texts.length > 0 && highlightSupported();
+  if (!wanted) {
+    chat?.dispose();
+    chat = null;
+    if (state.inChat) setState({ inChat: false });
+    return;
+  }
+  if (chat === null && readTarget !== null) {
+    chat = new ChatHighlighter(readTarget, state.texts);
+    // Too little of the speech found in the message: leave it to the card.
+    if (chat.coverage < MIN_CHAT_COVERAGE) { chat.dispose(); chat = null; readTarget = null; }
+  }
+  const inChat = chat !== null;
+  if (inChat !== state.inChat) setState({ inChat });
+  chat?.render(state.cursor, state.timings);
+}
 const listeners = new Set<() => void>();
 
 function subscribe(listener: () => void): () => void {
@@ -241,7 +287,10 @@ function updateCursor(): void {
   const element = audio;
   if (element === null || state.texts.length === 0) return;
   const next = locate(element.currentTime, state.starts, state.timings);
-  if (!sameCursor(next, state.cursor)) setState({ cursor: next });
+  if (!sameCursor(next, state.cursor)) {
+    setState({ cursor: next });
+    chat?.render(next, state.timings);
+  }
 }
 function startTicker(): void {
   if (ticker !== null) return;
@@ -278,6 +327,7 @@ function chunkQueued(id: string, mine: number, index: number, start: number): vo
         timings[index] = buildTiming(text, boundaries);
         setState({ timings });
         updateCursor();
+        chat?.render(state.cursor, state.timings);
         return;
       } catch {
         await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
@@ -420,7 +470,11 @@ function stop(): void {
   downloadComplete = false;
   automaticallyBuffering = false;
   playbackFailed = false;
-  state = { ...IDLE, rate: state.rate, showText: state.showText };
+  chat?.dispose();
+  chat = null;
+  readTarget = null;
+  clearChatHighlights();
+  state = { ...IDLE, rate: state.rate, mode: state.mode };
   emit();
 }
 
@@ -479,9 +533,11 @@ function seekToWord(chunk: number, word: number): void {
   seekBy(start + timed.start + 0.03 - audio.currentTime);
 }
 
-function toggleText(): void {
-  saveShowText(!state.showText);
-  setState({ showText: !state.showText });
+function cycleMode(): void {
+  const next = HIGHLIGHT_MODES[(HIGHLIGHT_MODES.indexOf(state.mode) + 1) % HIGHLIGHT_MODES.length] ?? "chat";
+  saveMode(next);
+  setState({ mode: next });
+  syncChat();
 }
 
 function cycleRate(): void {
@@ -498,8 +554,10 @@ async function speak(input: {
   threadId: string;
   text: string;
   label: string;
+  target: MessageTarget | null;
 }): Promise<void> {
   stop();
+  readTarget = input.target;
   const mine = ++generation;
   setState({
     status: "loading",
@@ -529,6 +587,7 @@ async function speak(input: {
     activeJob = id;
     const chunkTexts = Array.isArray(texts) && texts.length === count ? texts : [];
     setState({ texts: chunkTexts, starts: chunkTexts.map(() => null), timings: chunkTexts.map(() => null), cursor: null });
+    syncChat();
     const onQueued = (index: number, start: number) => { chunkQueued(id, mine, index, start); };
 
     const element = ensureAudio();
@@ -676,10 +735,14 @@ function TransportButton({
 }
 
 /** Three text lines: the glyph for showing or hiding the reading card. */
-function TextGlyph() {
+function TextGlyph({ mode }: { mode: HighlightMode }) {
   return (
     <svg viewBox="0 0 24 24" className="size-4 max-md:pointer-coarse:size-5" fill="none" aria-hidden data-icon="read-aloud-text">
-      <path d="M4 6.5h16M4 12h16M4 17.5h10" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />
+      {/* In chat: lines with one marked word. Card: lines in a frame. Off: lines struck through. */}
+      <path d="M4 6.5h16M4 12h16M4 17.5h10" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" opacity={mode === "off" ? 0.45 : 1} />
+      {mode === "chat" && <rect x="9" y="9.5" width="7" height="5" rx="1.2" fill="currentColor" />}
+      {mode === "card" && <rect x="1.5" y="3" width="21" height="18" rx="3" stroke="currentColor" strokeWidth="1.4" />}
+      {mode === "off" && <path d="M4 20 20 4" stroke="currentColor" strokeWidth="1.9" strokeLinecap="round" />}
     </svg>
   );
 }
@@ -815,8 +878,8 @@ function ReadAloudPlayer() {
   useEffect(() => {
     const stored = loadRate();
     if (stored !== getState().rate) setState({ rate: stored });
-    const showText = loadShowText();
-    if (showText !== getState().showText) setState({ showText });
+    const mode = loadMode();
+    if (mode !== getState().mode) setState({ mode });
   }, []);
 
   // Auto-stop on navigating away from the thread being read.
@@ -844,7 +907,9 @@ function ReadAloudPlayer() {
   // Both waits show the spinner and the "Preparing" copy.
   const isBusy = isPreparing || player.status === "buffering";
 
-  const showCard = player.showText && !isError && player.texts.length > 0;
+  // The card shows when chosen, and in chat mode whenever the message could not be found.
+  const showCard = !isError && player.texts.length > 0 &&
+    (player.mode === "card" || (player.mode === "chat" && !player.inChat));
 
   return (
     <div
@@ -959,10 +1024,16 @@ function ReadAloudPlayer() {
           </button>
 
           <TransportButton
-            onClick={toggleText}
-            label={player.showText ? "Hide text" : "Show text with highlighting"}
+            onClick={cycleMode}
+            label={
+              player.mode === "chat"
+                ? "Highlighting in the chat: tap for the card"
+                : player.mode === "card"
+                  ? "Highlighting in a card: tap to turn off"
+                  : "Highlighting off: tap to highlight in the chat"
+            }
           >
-            <TextGlyph />
+            <TextGlyph mode={player.mode} />
           </TransportButton>
         </>
       )}
@@ -993,7 +1064,23 @@ export default definePluginApp((app) => {
           : message.role === "assistant"
             ? "assistant message"
             : "your message";
-      void speak({ threadId, text, label });
+      // Runs synchronously inside the click, so the pressed button is still known.
+      const target = findPressedMessage();
+      void speak({ threadId, text, label, target });
+    },
+  });
+
+  // Remember which button was pressed, and add the highlight colours.
+  app.contentScripts.register({
+    id: "read-aloud-chat-highlight",
+    mount: () => {
+      const untrack = trackPresses();
+      const unstyle = installHighlightStyle();
+      return () => {
+        untrack();
+        unstyle();
+        clearChatHighlights();
+      };
     },
   });
 
