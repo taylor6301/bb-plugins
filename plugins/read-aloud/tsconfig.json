@@ -21,6 +21,8 @@
     "karaoke.ts",
     "karaoke.test.ts",
     "chat-highlight.ts",
+    "markdown.tsx",
+    "markdown.test.tsx",
     "server.test.ts",
     "app.tsx",
     "components",

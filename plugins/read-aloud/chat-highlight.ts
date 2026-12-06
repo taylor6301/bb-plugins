@@ -139,10 +139,14 @@ export class ChatHighlighter {
   /** Share of spoken words found on screen; low means the card should show. */
   coverage = 0;
 
-  constructor(target: MessageTarget, texts: readonly string[]) {
+  /** When set (the reading card), follow by scrolling this box, always. */
+  private readonly scroller: HTMLElement | null;
+
+  constructor(target: MessageTarget, texts: readonly string[], options: { scroller?: HTMLElement; skip?: readonly string[] } = {}) {
     this.target = target;
+    this.scroller = options.scroller ?? null;
     this.texts = texts;
-    this.tokens = texts.map(tokenize);
+    this.tokens = texts.map((text) => tokenize(text, options.skip ?? []));
     this.reindex();
   }
 
@@ -236,6 +240,16 @@ export class ChatHighlighter {
     if (range === null) return;
     const rect = range.getBoundingClientRect();
     if (rect.width === 0 && rect.height === 0) return;
+    if (this.scroller !== null) {
+      // The card is there to be followed: keep the word in its top third.
+      const box = this.scroller.getBoundingClientRect();
+      const margin = 24;
+      if (rect.top < box.top + margin || rect.bottom > box.bottom - margin) {
+        const top = this.scroller.scrollTop + (rect.top - box.top) - this.scroller.clientHeight / 3;
+        this.scroller.scrollTo({ top: Math.max(0, top), behavior: "smooth" });
+      }
+      return;
+    }
     const margin = 80;
     const visible = rect.top >= margin && rect.bottom <= window.innerHeight - margin;
     if (!visible && this.lastWordVisible) {
@@ -243,6 +257,25 @@ export class ChatHighlighter {
       return;
     }
     this.lastWordVisible = visible;
+  }
+
+  /** The spoken word at a point in the message (node and offset from a click), if any. */
+  wordAt(node: Node, offset: number, timings: readonly (ChunkTiming | null)[]): { chunk: number; word: number } | null {
+    const index = this.index;
+    if (index === null || !(node instanceof Text)) return null;
+    const at = index.nodes.indexOf(node);
+    if (at < 0) return null;
+    const position = (index.starts[at] ?? 0) + offset;
+    for (let chunk = 0; chunk < this.placed.length; chunk += 1) {
+      const placed = this.placed[chunk] ?? [];
+      const token = placed.findIndex((range) => range !== null && position >= range.from && position <= range.to);
+      if (token < 0) continue;
+      const from = this.tokens[chunk]?.[token]?.from ?? -1;
+      const words = timings[chunk]?.words ?? [];
+      const word = words.findIndex((timed) => from >= timed.from && from < timed.to);
+      return word < 0 ? null : { chunk, word };
+    }
+    return null;
   }
 
   private clearPaint(): void {

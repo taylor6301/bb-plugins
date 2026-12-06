@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { alignTokens, alignWords, buildTiming, locate, segments, sentenceRanges, tokenAt, tokenize, type Boundary } from "./karaoke";
+import { alignTokens, alignWords, buildTiming, locate, segments, sentenceRanges, tableHeaders, tokenAt, tokenize, type Boundary } from "./karaoke";
 import { parseBoundaries } from "./synth";
 
 const word = (text: string, offset: number, duration = 0.2): Boundary => ({ kind: "word", text, offset, duration });
@@ -83,6 +83,13 @@ describe("in-chat placement", () => {
     expect(tokenAt(tokens, 5)).toBe(1);
     expect(tokenAt(tokens, 7)).toBe(2);
     expect(tokenAt(tokens, 99)).toBe(-1);
+  });
+
+  it("leaves out spoken table column names, taken from the message's tables", () => {
+    const markdown = "| | **Read Aloud** (76) | `Open TTS` |\n|---|---|---|\n| Works | Yes | No |";
+    const headers = tableHeaders(markdown);
+    expect(headers).toEqual(["Read Aloud (76)", "Open TTS"]);
+    expect(tokenize("Works. Read Aloud (76): Yes. Open TTS: No.", headers).map((token) => token.text)).toEqual(["Works", "Yes", "No"]);
   });
 
   it("leaves out the words the reader adds for code and tables", () => {

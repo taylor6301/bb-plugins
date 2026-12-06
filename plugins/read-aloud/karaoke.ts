@@ -196,8 +196,32 @@ export interface Token extends Range {
   text: string;
 }
 
-/** Words of a chunk, without the punctuation that hugs them. */
-export function tokenize(text: string): Token[] {
+/**
+ * Column names of a message's tables, as the reader speaks them. A table is
+ * read row by row with each value prefixed by its column name, but on screen
+ * the names appear once, at the top; matching the repeats would drag the
+ * highlight through the table and lose its place.
+ */
+export function tableHeaders(markdown: string): string[] {
+  const lines = markdown.split("\n");
+  const headers = new Set<string>();
+  for (let index = 0; index + 1 < lines.length; index += 1) {
+    const row = lines[index] ?? "";
+    const next = lines[index + 1] ?? "";
+    if (!/^\s*\|.*\|\s*$/.test(row) || !/^\s*\|(\s*:?-+:?\s*\|)+\s*$/.test(next)) continue;
+    for (const cell of row.trim().replace(/^\|/, "").replace(/\|$/, "").split(/(?<!\\)\|/)) {
+      const name = cell
+        .replace(/\[([^\]]+)\]\([^)]*\)/g, "$1")
+        .replace(/[`*~]|(?<!\w)_|_(?!\w)/g, "")
+        .trim();
+      if (name !== "") headers.add(name);
+    }
+  }
+  return [...headers];
+}
+
+/** Words of a chunk, without the punctuation that hugs them. `skip` lists spoken table column names. */
+export function tokenize(text: string, skip: readonly string[] = []): Token[] {
   const tokens: Token[] = [];
   // Words the reader adds that are not on screen: "(typescript code block, 12
   // lines)" and "Table, 3 rows." Matching them would pull the cursor astray.
@@ -205,6 +229,12 @@ export function tokenize(text: string): Token[] {
   const markers = /\((?:[^\s()]+ )?code block, \d+ lines?\)|\bTable, \d+ rows?\./g;
   let marker: RegExpExecArray | null;
   while ((marker = markers.exec(text)) !== null) added.push({ from: marker.index, to: marker.index + marker[0].length });
+  for (const name of skip) {
+    const spoken = `${name}:`;
+    for (let at = text.indexOf(spoken); at >= 0; at = text.indexOf(spoken, at + spoken.length)) {
+      added.push({ from: at, to: at + spoken.length });
+    }
+  }
   const pattern = /\S+/g;
   let match: RegExpExecArray | null;
   while ((match = pattern.exec(text)) !== null) {
@@ -235,14 +265,23 @@ export function alignTokens(haystack: string, tokens: readonly Token[]): (Range 
     const near = needle.length <= 2 ? 24 : NEAR;
     let at = haystack.indexOf(needle, cursor);
     if (at < 0 || at - cursor > near) {
-      // Resync: accept a far match only if the next word follows it closely.
+      // Resync: accept a far match only if the next two words follow it
+      // closely. One following word is not enough: a table's column names are
+      // spoken again on every row, and "Read Aloud" also turns up further down.
       at = -1;
-      const next = (tokens[index + 1]?.text ?? "").toLowerCase();
+      const following = [tokens[index + 1], tokens[index + 2]]
+        .filter((token) => token !== undefined)
+        .map((token) => (token?.text ?? "").toLowerCase());
       let probe = haystack.indexOf(needle, cursor);
       while (needle.length > 2 && probe >= 0 && probe - cursor <= RESYNC) {
-        const after = probe + needle.length;
-        const follow = next === "" ? after : haystack.indexOf(next, after);
-        if (follow >= 0 && follow - after <= 40) { at = probe; break; }
+        let after = probe + needle.length;
+        let ok = true;
+        for (const next of following) {
+          const follow = haystack.indexOf(next, after);
+          if (follow < 0 || follow - after > 40) { ok = false; break; }
+          after = follow + next.length;
+        }
+        if (ok) { at = probe; break; }
         probe = haystack.indexOf(needle, probe + 1);
       }
     }
