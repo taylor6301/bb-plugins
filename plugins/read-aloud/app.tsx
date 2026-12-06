@@ -193,6 +193,8 @@ function ensureAudio(): HTMLAudioElement {
   // "waiting" also fires before the first frame and right after a seek.
   const onStarved = () => {
     if (element.getAttribute("src") === null) return;
+    // A seek into audio we already hold fires "waiting" too; that is not starving.
+    if (element.seeking && bufferedAhead(element) > 0.5) return;
     if (!downloadComplete && getState().status === "playing") {
       automaticallyBuffering = true;
       element.pause();
@@ -261,18 +263,23 @@ function chunkQueued(id: string, mine: number, index: number, start: number): vo
   setState({ starts });
   updateCursor();
   void (async () => {
-    try {
-      const response = await fetch(`${PLUGIN_ROUTE}/timing?id=${encodeURIComponent(id)}&index=${index}`);
-      if (!response.ok) return;
-      const { boundaries } = (await response.json()) as { boundaries?: Boundary[] };
-      const text = state.texts[index];
-      if (mine !== generation || text === undefined || !Array.isArray(boundaries)) return;
-      const timings = [...state.timings];
-      timings[index] = buildTiming(text, boundaries);
-      setState({ timings });
-      updateCursor();
-    } catch {
-      // Highlighting is extra: the audio plays on without it.
+    // Highlighting is extra: after a few failed tries the audio plays on without it.
+    for (let attempt = 1; attempt <= 3 && mine === generation; attempt += 1) {
+      try {
+        const response = await fetch(`${PLUGIN_ROUTE}/timing?id=${encodeURIComponent(id)}&index=${index}`);
+        if (response.status === 404 || response.status === 410) return;
+        if (!response.ok) throw new Error(`timing ${response.status}`);
+        const { boundaries } = (await response.json()) as { boundaries?: Boundary[] };
+        const text = state.texts[index];
+        if (mine !== generation || text === undefined || !Array.isArray(boundaries)) return;
+        const timings = [...state.timings];
+        timings[index] = buildTiming(text, boundaries);
+        setState({ timings });
+        updateCursor();
+        return;
+      } catch {
+        await new Promise((resolve) => setTimeout(resolve, 500 * attempt));
+      }
     }
   })();
 }
@@ -452,7 +459,9 @@ function seekToWord(chunk: number, word: number): void {
   const start = state.starts[chunk];
   const timed = state.timings[chunk]?.words[word];
   if (audio === null || start === null || start === undefined || timed === undefined) return;
-  seekBy(start + timed.start - audio.currentTime);
+  // Land just inside the word: float error or MP3 frame snapping on the exact
+  // start can put the playhead a hair early and light the word before it.
+  seekBy(start + timed.start + 0.03 - audio.currentTime);
 }
 
 function toggleText(): void {
@@ -703,7 +712,11 @@ const ChunkText = memo(function ChunkText({
           <span
             key={at}
             data-active-word={active ? "" : undefined}
-            onClick={isWord ? () => { seekToWord(index, run.word ?? 0); } : undefined}
+            onClick={isWord ? () => {
+              // Dragging to select text ends in a click; that is not a jump.
+              if ((window.getSelection()?.toString() ?? "") !== "") return;
+              seekToWord(index, run.word ?? 0);
+            } : undefined}
             style={{
               ...(run.inSentence ? SENTENCE_STYLE : null),
               ...(active ? WORD_STYLE : null),
@@ -734,7 +747,9 @@ function ReadingCard({ player }: { player: PlayerState }) {
       box.querySelector<HTMLElement>("[data-active-word]") ??
       (cursor === null ? null : box.querySelector<HTMLElement>(`[data-chunk="${cursor.chunk}"]`));
     if (target === null) return;
-    const top = target.offsetTop - box.offsetTop;
+    // The card is position: relative, so it is the spans' offsetParent and
+    // offsetTop is already measured from the card's top.
+    const top = target.offsetTop;
     const bottom = top + target.offsetHeight;
     const margin = 24;
     if (top < box.scrollTop + margin || bottom > box.scrollTop + box.clientHeight - margin) {

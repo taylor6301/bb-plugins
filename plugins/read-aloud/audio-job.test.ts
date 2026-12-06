@@ -17,6 +17,18 @@ describe("verified audio chunks", () => {
     expect(await job.chunk(0)).toBe(first);
     expect(synth).toHaveBeenCalledTimes(2);
   });
+  it("keeps only the successful attempt's word timings", async () => {
+    let attempts = 0;
+    const job = new AudioJob(["Hello there."], async function* (_text, _signal, onBoundary) {
+      attempts++;
+      onBoundary({ kind: "word", text: attempts === 1 ? "stale" : "Hello", offset: 0.1, duration: 0.2 });
+      yield new Uint8Array([attempts]);
+      if (attempts === 1) throw new Error("connection lost before turn.end");
+      onBoundary({ kind: "word", text: "there", offset: 0.4, duration: 0.2 });
+    }, vi.fn());
+    expect((await job.boundaries(0)).map((boundary) => boundary.text)).toEqual(["Hello", "there"]);
+    expect([...(await job.chunk(0))]).toEqual([2]);
+  });
   it("reports exhausted retries without returning partial audio", async () => {
     const synth = vi.fn(async function* () { yield new Uint8Array([1]); throw new Error("lost"); });
     const job = new AudioJob(["Words"], synth, vi.fn());
