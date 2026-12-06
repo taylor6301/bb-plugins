@@ -15,34 +15,38 @@ interface ChunkResult {
 }
 
 /**
- * Microsoft's speech service sometimes refuses connections outright (close code
- * 1006, no audio) for a while, apparently throttling. Seen on 2026-12-06 from
- * the Mac running bb, never from brain. So: few connections at once, and
- * patient retries; the audio already buffered keeps playing meanwhile.
+ * Microsoft's speech service sometimes allows a client only one connection at
+ * a time: while one chunk streams, any other connection is closed at once (code
+ * 1006, no audio). Seen on 2026-12-06 from the Mac running bb, never from
+ * brain. Table-heavy messages make long chunks that take up to a minute to
+ * stream, long enough for a waiting chunk to use up all its retries. So chunks
+ * are synthesized one at a time, the next one to be played first, with patient
+ * retries for refusals that still happen; buffered audio keeps playing.
  */
 export const MAX_ATTEMPTS = 6;
-const MAX_CONNECTIONS = 2;
+const MAX_CONNECTIONS = 1;
 /** Wait before attempt n (n >= 2): 1, 2, 4, 8, 8 seconds, plus up to 30% jitter. */
 export function retryDelay(attempt: number, random: () => number = Math.random): number {
   const base = 1000 * Math.min(8, 2 ** (attempt - 2));
   return Math.round(base * (1 + 0.3 * random()));
 }
 
-/** Server-wide limit on simultaneous speech connections. */
+/** Server-wide limit on simultaneous speech connections; lowest chunk index goes first. */
 let active = 0;
-const waiting: (() => void)[] = [];
-async function acquire(signal: AbortSignal): Promise<() => void> {
+const waiting: { index: number; wake: () => void }[] = [];
+async function acquire(index: number, signal: AbortSignal): Promise<() => void> {
   while (active >= MAX_CONNECTIONS) {
     signal.throwIfAborted();
     await new Promise<void>((resolve) => {
-      const wake = () => {
-        signal.removeEventListener("abort", wake);
-        const at = waiting.indexOf(wake);
+      const entry = { index, wake: () => {} };
+      entry.wake = () => {
+        signal.removeEventListener("abort", entry.wake);
+        const at = waiting.indexOf(entry);
         if (at >= 0) waiting.splice(at, 1);
         resolve();
       };
-      waiting.push(wake);
-      signal.addEventListener("abort", wake, { once: true });
+      waiting.push(entry);
+      signal.addEventListener("abort", entry.wake, { once: true });
     });
   }
   signal.throwIfAborted();
@@ -52,7 +56,9 @@ async function acquire(signal: AbortSignal): Promise<() => void> {
     if (released) return;
     released = true;
     active -= 1;
-    waiting[0]?.();
+    let next: (typeof waiting)[number] | undefined;
+    for (const entry of waiting) if (next === undefined || entry.index < next.index) next = entry;
+    next?.wake();
   };
 }
 
@@ -110,7 +116,7 @@ export class AudioJob {
       let receivedBytes = 0;
       // Per attempt, so a retried chunk never carries a failed attempt's words.
       const boundaries: SpeechBoundary[] = [];
-      const release = await acquire(signal);
+      const release = await acquire(index, signal);
       try {
         // The read may have been stopped while waiting for a free connection.
         signal.throwIfAborted();
