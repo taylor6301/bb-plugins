@@ -27,7 +27,6 @@ import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
 import {
   definePluginApp,
-  useBbContext,
   useRealtime,
 } from "@get-bb/plugin-sdk/app";
 import { Icon } from "@/components/ui/icon";
@@ -115,7 +114,7 @@ type Status =
 
 interface PlayerState {
   status: Status;
-  /** Thread the audio belongs to, so switching away can stop it. */
+  /** Thread the audio belongs to: a new prompt there stops it, and its tab shows a speaker. */
   threadId: string | null;
   label: string;
   error: string | null;
@@ -185,6 +184,41 @@ function subscribe(listener: () => void): () => void {
     listeners.delete(listener);
   };
 }
+/**
+ * The thread being read shows a speaker on its tab and sidebar row, so it can be
+ * found after switching away. Set through the content script's
+ * experimental_setThreadRowStatus, which survives route changes; feature-detected
+ * because older bb clients lack it.
+ */
+type RowStatusSetter = (threadId: string, status: { icon: string; label: string; tone?: "default" | "running" } | null) => void;
+let setRowStatus: RowStatusSetter | null = null;
+let markedThread: string | null = null;
+let markedKey = "";
+const SPEAKER_ICON = "read-aloud.speaker";
+
+function syncRowStatus(): void {
+  if (setRowStatus === null) return;
+  const { status, threadId } = state;
+  const showing = threadId !== null && status !== "idle" && status !== "error";
+  const target = showing ? threadId : null;
+  if (markedThread !== null && markedThread !== target) {
+    setRowStatus(markedThread, null);
+    markedThread = null;
+    markedKey = "";
+  }
+  if (target === null) return;
+  const paused = status === "paused";
+  const key = `${target}:${paused}`;
+  if (key === markedKey) return;
+  setRowStatus(target, {
+    icon: SPEAKER_ICON,
+    label: paused ? "Read aloud paused" : "Reading aloud",
+    tone: paused ? "default" : "running",
+  });
+  markedThread = target;
+  markedKey = key;
+}
+
 function getState(): PlayerState {
   return state;
 }
@@ -194,6 +228,7 @@ function emit(): void {
 function setState(patch: Partial<PlayerState>): void {
   state = { ...state, ...patch };
   emit();
+  if ("status" in patch || "threadId" in patch) syncRowStatus();
 }
 
 /**
@@ -483,6 +518,7 @@ function stop(): void {
   clearChatHighlights();
   state = { ...IDLE, rate: state.rate, mode: state.mode };
   emit();
+  syncRowStatus();
 }
 
 function pause(): void {
@@ -930,7 +966,6 @@ function ReadingCard({ player }: { player: PlayerState }) {
 /** The floating transport. Renders nothing unless audio is active. */
 function ReadAloudPlayer() {
   const player = useSyncExternalStore(subscribe, getState, getState);
-  const { threadId } = useBbContext();
 
   // Apply the stored speed and text preference once, before anything plays.
   useEffect(() => {
@@ -940,11 +975,8 @@ function ReadAloudPlayer() {
     if (mode !== getState().mode) setState({ mode });
   }, []);
 
-  // Auto-stop on navigating away from the thread being read.
-  useEffect(() => {
-    if (player.threadId === null) return;
-    if (threadId !== null && threadId !== player.threadId) stop();
-  }, [threadId, player.threadId]);
+  // Playback carries on when you switch threads; the thread being read shows a
+  // speaker in place of its draft dot (see syncRowStatus).
 
   // Auto-stop when a new prompt starts this thread running. The server
   // publishes on thread.active; we only care about the thread we are reading.
@@ -1108,7 +1140,20 @@ function ReadAloudPlayer() {
   );
 }
 
+/** The speaker shown on the tab of the thread being read (assets/speaker.svg). */
+function SpeakerIcon({ className }: { className?: string }) {
+  return (
+    <svg className={className} viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+      <path d="M13 4.5a1 1 0 0 0-1.7-.7L7.2 8H4a1.5 1.5 0 0 0-1.5 1.5v5A1.5 1.5 0 0 0 4 16h3.2l4.1 4.2a1 1 0 0 0 1.7-.7v-15z" />
+      <path d="M16.2 8.3a1 1 0 0 1 1.4 0 5.5 5.5 0 0 1 0 7.4 1 1 0 0 1-1.4-1.4 3.5 3.5 0 0 0 0-4.6 1 1 0 0 1 0-1.4z" />
+      <path d="M19.1 5.4a1 1 0 0 1 1.4 0 9.5 9.5 0 0 1 0 13.2 1 1 0 0 1-1.4-1.4 7.5 7.5 0 0 0 0-10.4 1 1 0 0 1 0-1.4z" />
+    </svg>
+  );
+}
+
 export default definePluginApp((app) => {
+  app.experimental_icons.register({ name: SPEAKER_ICON, component: SpeakerIcon });
+
   app.slots.messageAction({
     id: "read-aloud",
     title: "Read aloud",
@@ -1131,13 +1176,21 @@ export default definePluginApp((app) => {
   // Remember which button was pressed, and add the highlight colours.
   app.contentScripts.register({
     id: "read-aloud-chat-highlight",
-    mount: () => {
+    mount: (context) => {
       const untrack = trackPresses();
       const unstyle = installHighlightStyle();
+      setRowStatus = (context.experimental_setThreadRowStatus as RowStatusSetter | undefined) ?? null;
+      markedThread = null;
+      markedKey = "";
+      syncRowStatus();
       return () => {
         untrack();
         unstyle();
         clearChatHighlights();
+        // The host clears this generation's row statuses itself.
+        setRowStatus = null;
+        markedThread = null;
+        markedKey = "";
       };
     },
   });
