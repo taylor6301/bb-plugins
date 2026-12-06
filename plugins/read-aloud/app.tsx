@@ -11,7 +11,7 @@
 // and hence the module-level store below — `run` fires outside React and has to
 // reach the overlay, which may mount, unmount, and remount underneath it.
 import { downloadChunks } from "./download";
-import { buildTiming, locate, sameCursor, segments, type Boundary, type ChunkTiming, type Cursor } from "./karaoke";
+import { buildTiming, locate, sameCursor, segments, tableHeaders, type Boundary, type ChunkTiming, type Cursor } from "./karaoke";
 import {
   ChatHighlighter,
   clearChatHighlights,
@@ -21,7 +21,8 @@ import {
   trackPresses,
   type MessageTarget,
 } from "./chat-highlight";
-import { memo, useEffect, useLayoutEffect, useRef } from "react";
+import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { renderMarkdown } from "./markdown";
 import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
 import {
@@ -122,6 +123,10 @@ interface PlayerState {
   rate: number;
   /** The speakable text of each chunk, in reading order. */
   texts: string[];
+  /** The message as written (markdown), for the formatted reading card. */
+  source: string;
+  /** Increments per read, so per-read view state resets. */
+  readId: number;
   /** Where each chunk starts in the audio, in seconds; null until it is queued. */
   starts: (number | null)[];
   /** Each chunk's words placed in its text; null until its timings arrive. */
@@ -140,6 +145,8 @@ const IDLE: Omit<PlayerState, "rate" | "mode"> = {
   error: null,
   position: 0,
   texts: [],
+  source: "",
+  readId: 0,
   starts: [],
   timings: [],
   cursor: null,
@@ -162,7 +169,7 @@ function syncChat(): void {
     return;
   }
   if (chat === null && readTarget !== null) {
-    chat = new ChatHighlighter(readTarget, state.texts);
+    chat = new ChatHighlighter(readTarget, state.texts, { skip: tableHeaders(state.source) });
     // Too little of the speech found in the message: leave it to the card.
     if (chat.coverage < MIN_CHAT_COVERAGE) { chat.dispose(); chat = null; readTarget = null; }
   }
@@ -563,6 +570,8 @@ async function speak(input: {
     status: "loading",
     threadId: input.threadId,
     label: input.label,
+    source: input.text,
+    readId: mine,
     error: null,
     position: 0,
   });
@@ -818,11 +827,39 @@ const ChunkText = memo(function ChunkText({
  */
 function ReadingCard({ player }: { player: PlayerState }) {
   const scroller = useRef<HTMLDivElement | null>(null);
+  const content = useRef<HTMLDivElement | null>(null);
+  const highlighter = useRef<ChatHighlighter | null>(null);
   const { cursor } = player;
+  // Formatted unless the message cannot be matched to the speech; then the
+  // plain spoken text, which always matches, as before.
+  const [formatted, setFormatted] = useState(() => player.source.trim() !== "" && highlightSupported());
+  const blocks = useMemo(() => (formatted ? renderMarkdown(player.source) : null), [formatted, player.source]);
+
+  useLayoutEffect(() => {
+    const element = content.current;
+    const box = scroller.current;
+    if (!formatted || element === null || box === null) return;
+    const card = new ChatHighlighter({ rowId: null, element }, player.texts, { scroller: box, skip: tableHeaders(player.source) });
+    if (card.coverage < MIN_CHAT_COVERAGE) {
+      card.dispose();
+      setFormatted(false);
+      return;
+    }
+    highlighter.current = card;
+    card.render(getState().cursor, getState().timings);
+    return () => {
+      card.dispose();
+      highlighter.current = null;
+    };
+  }, [formatted, player.texts]);
+
+  useLayoutEffect(() => {
+    highlighter.current?.render(cursor, player.timings);
+  }, [cursor, player.timings]);
 
   useLayoutEffect(() => {
     const box = scroller.current;
-    if (box === null) return;
+    if (box === null || formatted) return;
     const target =
       box.querySelector<HTMLElement>("[data-active-word]") ??
       (cursor === null ? null : box.querySelector<HTMLElement>(`[data-chunk="${cursor.chunk}"]`));
@@ -835,7 +872,25 @@ function ReadingCard({ player }: { player: PlayerState }) {
     if (top < box.scrollTop + margin || bottom > box.scrollTop + box.clientHeight - margin) {
       box.scrollTo({ top: Math.max(0, top - box.clientHeight / 3), behavior: "smooth" });
     }
-  }, [cursor]);
+  }, [cursor, formatted]);
+
+  /** Clicking a word in the formatted card jumps there, as in the plain one. */
+  const onFormattedClick = (event: { clientX: number; clientY: number }) => {
+    if ((window.getSelection()?.toString() ?? "") !== "") return;
+    const card = highlighter.current;
+    if (card === null) return;
+    const doc = document as Document & {
+      caretPositionFromPoint?: (x: number, y: number) => { offsetNode: Node; offset: number } | null;
+      caretRangeFromPoint?: (x: number, y: number) => globalThis.Range | null;
+    };
+    const position = doc.caretPositionFromPoint?.(event.clientX, event.clientY);
+    const range = position === undefined || position === null ? doc.caretRangeFromPoint?.(event.clientX, event.clientY) : null;
+    const node = position?.offsetNode ?? range?.startContainer;
+    const offset = position?.offset ?? range?.startOffset ?? 0;
+    if (node === undefined) return;
+    const hit = card.wordAt(node, offset, getState().timings);
+    if (hit !== null) seekToWord(hit.chunk, hit.word);
+  };
 
   return (
     <div
@@ -849,14 +904,16 @@ function ReadingCard({ player }: { player: PlayerState }) {
         borderRadius: "14px",
         padding: "14px 18px",
         fontSize: "15px",
-        lineHeight: 1.75,
-        whiteSpace: "pre-wrap",
+        lineHeight: formatted ? 1.6 : 1.75,
+        whiteSpace: formatted ? "normal" : "pre-wrap",
         overflowWrap: "anywhere",
         textAlign: "left",
       }}
       aria-label="Text being read"
     >
-      {player.texts.map((text, index) => (
+      {formatted ? (
+        <div ref={content} onClick={onFormattedClick} style={{ cursor: "pointer" }}>{blocks}</div>
+      ) : player.texts.map((text, index) => (
         <ChunkText
           key={index}
           index={index}
@@ -923,7 +980,7 @@ function ReadAloudPlayer() {
       )}
       style={{ display: "flex", flexDirection: "column", alignItems: "center", gap: "8px" }}
     >
-    {showCard && <ReadingCard player={player} />}
+    {showCard && <ReadingCard key={player.readId} player={player} />}
     <div
       className={cn(
         "bg-popover text-popover-foreground flex items-center gap-0.5",
