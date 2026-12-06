@@ -26,6 +26,10 @@
     {
       "name": "open-in-window",
       "source": "./plugins/open-in-window"
+    },
+    {
+      "name": "date-line",
+      "source": "./plugins/date-line"
     }
   ]
 }
