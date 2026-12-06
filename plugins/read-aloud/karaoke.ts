@@ -180,3 +180,89 @@ export function segments(text: string, timing: ChunkTiming | null, activeSentenc
   }
   return result;
 }
+
+// ---------------------------------------------------------------------------
+// In-chat highlighting: placing the spoken text in the rendered message.
+//
+// The chat shows formatted markdown, not the flattened text the voice reads:
+// code blocks are absent from speech, tables are spoken as sentences, links
+// keep only their label. So the spoken words are matched to the message's
+// visible text in order, each searched for a little ahead of the last. When a
+// word is not found nearby (after a skipped code block, say), a two-word
+// anchor is searched for further on, so one gap does not lose everything after.
+
+/** A word of a chunk's speakable text: where it sits in the chunk. */
+export interface Token extends Range {
+  text: string;
+}
+
+/** Words of a chunk, without the punctuation that hugs them. */
+export function tokenize(text: string): Token[] {
+  const tokens: Token[] = [];
+  // Words the reader adds that are not on screen: "(typescript code block, 12
+  // lines)" and "Table, 3 rows." Matching them would pull the cursor astray.
+  const added: Range[] = [];
+  const markers = /\((?:[^\s()]+ )?code block, \d+ lines?\)|\bTable, \d+ rows?\./g;
+  let marker: RegExpExecArray | null;
+  while ((marker = markers.exec(text)) !== null) added.push({ from: marker.index, to: marker.index + marker[0].length });
+  const pattern = /\S+/g;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(text)) !== null) {
+    const raw = match[0];
+    const lead = raw.length - raw.replace(/^[^\p{L}\p{N}£$€#@]+/u, "").length;
+    const core = raw.slice(lead).replace(/[^\p{L}\p{N}%]+$/u, "");
+    if (core === "") continue;
+    const from = match.index + lead;
+    if (added.some((range) => from >= range.from && from < range.to)) continue;
+    tokens.push({ text: core, from, to: from + core.length });
+  }
+  return tokens;
+}
+
+const NEAR = 120;
+const RESYNC = 6000;
+
+/**
+ * Where each token falls in `haystack` (the message's visible text), or null
+ * where it could not be placed. `haystack` should already be lower-cased.
+ */
+export function alignTokens(haystack: string, tokens: readonly Token[]): (Range | null)[] {
+  const placed: (Range | null)[] = [];
+  let cursor = 0;
+  for (let index = 0; index < tokens.length; index += 1) {
+    const needle = (tokens[index]?.text ?? "").toLowerCase();
+    // Short words ("a", "1", "to") turn up everywhere: only accept them close by.
+    const near = needle.length <= 2 ? 24 : NEAR;
+    let at = haystack.indexOf(needle, cursor);
+    if (at < 0 || at - cursor > near) {
+      // Resync: accept a far match only if the next word follows it closely.
+      at = -1;
+      const next = (tokens[index + 1]?.text ?? "").toLowerCase();
+      let probe = haystack.indexOf(needle, cursor);
+      while (needle.length > 2 && probe >= 0 && probe - cursor <= RESYNC) {
+        const after = probe + needle.length;
+        const follow = next === "" ? after : haystack.indexOf(next, after);
+        if (follow >= 0 && follow - after <= 40) { at = probe; break; }
+        probe = haystack.indexOf(needle, probe + 1);
+      }
+    }
+    if (at < 0) { placed.push(null); continue; }
+    placed.push({ from: at, to: at + needle.length });
+    cursor = at + needle.length;
+  }
+  return placed;
+}
+
+/** The token covering chunk character `at`, or the nearest one after it. */
+export function tokenAt(tokens: readonly Token[], at: number): number {
+  let low = 0;
+  let high = tokens.length - 1;
+  let found = -1;
+  while (low <= high) {
+    const middle = (low + high) >> 1;
+    const token = tokens[middle];
+    if (token !== undefined && token.from <= at) { found = middle; low = middle + 1; } else high = middle - 1;
+  }
+  if (found >= 0 && (tokens[found]?.to ?? 0) > at) return found;
+  return found + 1 < tokens.length ? found + 1 : -1;
+}
