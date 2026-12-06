@@ -73,6 +73,16 @@ Hiding the panel pauses new reviews; an in-flight review finishes and is saved. 
 bb plugin install path:. --plugin you-should-know
 ```
 
+## Date Line
+
+`plugins/date-line` shows one line above the chat box with today's date and the
+days left in this month, for example `Sunday 6 December 2026 · 25 days left in
+December`. It refreshes itself just after midnight.
+
+```sh
+bb plugin install git:https://github.com/taylor6301/bb-plugins.git@main --plugin date-line
+```
+
 Development commands:
 
 ```sh
