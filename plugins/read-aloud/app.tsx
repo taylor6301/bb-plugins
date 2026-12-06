@@ -23,6 +23,7 @@ import {
 } from "./chat-highlight";
 import { memo, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { renderMarkdown } from "./markdown";
+import { markTab, threadTitle } from "./tab-marker";
 import type { ReactNode } from "react";
 import { useSyncExternalStore } from "react";
 import {
@@ -196,11 +197,15 @@ let markedThread: string | null = null;
 let markedKey = "";
 const SPEAKER_ICON = "read-aloud.speaker";
 
+/** Title of the thread being read, captured when the read starts, for its tab. */
+let readingTitle: string | null = null;
+
 function syncRowStatus(): void {
-  if (setRowStatus === null) return;
   const { status, threadId } = state;
   const showing = threadId !== null && status !== "idle" && status !== "error";
   const target = showing ? threadId : null;
+  markTab(target === null ? null : readingTitle, status === "paused");
+  if (setRowStatus === null) return;
   if (markedThread !== null && markedThread !== target) {
     setRowStatus(markedThread, null);
     markedThread = null;
@@ -1169,6 +1174,7 @@ export default definePluginApp((app) => {
             : "your message";
       // Runs synchronously inside the click, so the pressed button is still known.
       const target = findPressedMessage();
+      readingTitle = threadTitle(threadId);
       void speak({ threadId, text, label, target });
     },
   });
@@ -1187,7 +1193,8 @@ export default definePluginApp((app) => {
         untrack();
         unstyle();
         clearChatHighlights();
-        // The host clears this generation's row statuses itself.
+        // The host clears this generation's row statuses itself; the tab mark is ours.
+        markTab(null);
         setRowStatus = null;
         markedThread = null;
         markedKey = "";
