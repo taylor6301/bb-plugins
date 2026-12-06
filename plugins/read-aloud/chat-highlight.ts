@@ -32,8 +32,10 @@ export function installHighlightStyle(): () => void {
   const style = document.createElement("style");
   style.id = STYLE_ID;
   style.textContent =
-    `::highlight(${SENTENCE}) { background-color: color-mix(in oklab, var(--primary) 14%, transparent); }\n` +
-    `::highlight(${WORD}) { background-color: var(--primary); color: var(--primary-foreground); }`;
+    // Taylor's colours (2026-12-06): soft pink sentence, stronger pink word,
+    // black text on both so it stays readable on a dark theme too.
+    `::highlight(${SENTENCE}) { background-color: #F1D8FB; color: #000000; }\n` +
+    `::highlight(${WORD}) { background-color: #D992F4; color: #000000; }`;
   document.head.appendChild(style);
   return () => { style.remove(); };
 }

@@ -753,16 +753,17 @@ function TextGlyph({ mode }: { mode: HighlightMode }) {
  * ships the utility classes it uses itself.
  */
 const SENTENCE_STYLE = {
-  backgroundColor: "color-mix(in oklab, var(--primary) 14%, transparent)",
+  backgroundColor: "#F1D8FB",
+  color: "#000000",
   borderRadius: "3px",
   boxDecorationBreak: "clone",
   WebkitBoxDecorationBreak: "clone",
 } as const;
 const WORD_STYLE = {
-  backgroundColor: "var(--primary)",
-  color: "var(--primary-foreground)",
+  backgroundColor: "#D992F4",
+  color: "#000000",
   borderRadius: "3px",
-  boxShadow: "0 0 0 2px var(--primary)",
+  boxShadow: "0 0 0 2px #D992F4",
 } as const;
 
 /**
