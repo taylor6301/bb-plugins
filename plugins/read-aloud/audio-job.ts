@@ -14,6 +14,48 @@ interface ChunkResult {
   boundaries: SpeechBoundary[];
 }
 
+/**
+ * Microsoft's speech service sometimes refuses connections outright (close code
+ * 1006, no audio) for a while, apparently throttling. Seen on 2026-12-06 from
+ * the Mac running bb, never from brain. So: few connections at once, and
+ * patient retries; the audio already buffered keeps playing meanwhile.
+ */
+export const MAX_ATTEMPTS = 6;
+const MAX_CONNECTIONS = 2;
+/** Wait before attempt n (n >= 2): 1, 2, 4, 8, 8 seconds, plus up to 30% jitter. */
+export function retryDelay(attempt: number, random: () => number = Math.random): number {
+  const base = 1000 * Math.min(8, 2 ** (attempt - 2));
+  return Math.round(base * (1 + 0.3 * random()));
+}
+
+/** Server-wide limit on simultaneous speech connections. */
+let active = 0;
+const waiting: (() => void)[] = [];
+async function acquire(signal: AbortSignal): Promise<() => void> {
+  while (active >= MAX_CONNECTIONS) {
+    signal.throwIfAborted();
+    await new Promise<void>((resolve) => {
+      const wake = () => {
+        signal.removeEventListener("abort", wake);
+        const at = waiting.indexOf(wake);
+        if (at >= 0) waiting.splice(at, 1);
+        resolve();
+      };
+      waiting.push(wake);
+      signal.addEventListener("abort", wake, { once: true });
+    });
+  }
+  signal.throwIfAborted();
+  active += 1;
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    active -= 1;
+    waiting[0]?.();
+  };
+}
+
 export class AudioJob {
   readonly createdAt = Date.now();
   lastUsedAt = this.createdAt;
@@ -24,8 +66,12 @@ export class AudioJob {
   private readonly synthesize: SynthesizeChunk;
   private readonly warn: (message: string) => void;
 
-  constructor(texts: readonly string[], synthesize: SynthesizeChunk, warn: (message: string) => void) {
+  /** Milliseconds to wait before a retry; replaceable for tests. */
+  private readonly wait: (attempt: number) => number;
+
+  constructor(texts: readonly string[], synthesize: SynthesizeChunk, warn: (message: string) => void, wait: (attempt: number) => number = retryDelay) {
     this.texts = texts;
+    this.wait = wait;
     this.synthesize = synthesize;
     this.warn = warn;
   }
@@ -58,13 +104,16 @@ export class AudioJob {
     const text = this.texts[index];
     if (text === undefined) throw new Error("Invalid audio chunk index");
     let last: unknown;
-    for (let attempt = 1; attempt <= 3; attempt++) {
+    for (let attempt = 1; attempt <= MAX_ATTEMPTS; attempt++) {
       signal.throwIfAborted();
-      if (attempt > 1) await delay(500 * 2 ** (attempt - 2), undefined, { signal });
+      if (attempt > 1) await delay(this.wait(attempt), undefined, { signal });
       let receivedBytes = 0;
       // Per attempt, so a retried chunk never carries a failed attempt's words.
       const boundaries: SpeechBoundary[] = [];
+      const release = await acquire(signal);
       try {
+        // The read may have been stopped while waiting for a free connection.
+        signal.throwIfAborted();
         const parts: Uint8Array[] = [];
         let size = 0;
         for await (const bytes of this.synthesize(text, signal, (boundary) => { boundaries.push(boundary); })) {
@@ -83,10 +132,12 @@ export class AudioJob {
       } catch (cause) {
         signal.throwIfAborted();
         last = cause;
-        this.warn(`chunk ${index + 1}/${this.texts.length} attempt ${attempt}/3 failed after ${receivedBytes} bytes: ${String(cause)}`);
+        this.warn(`chunk ${index + 1}/${this.texts.length} attempt ${attempt}/${MAX_ATTEMPTS} failed after ${receivedBytes} bytes: ${String(cause)}`);
+      } finally {
+        release();
       }
     }
-    throw new Error(`Audio chunk ${index + 1} failed after 3 attempts: ${String(last)}`);
+    throw new Error(`Audio chunk ${index + 1} failed after ${MAX_ATTEMPTS} attempts: ${String(last)}`);
   }
 
   dispose(): void {
