@@ -6,15 +6,16 @@
 // voices. Each chunk is one HTTPS request returning the whole MP3.
 //
 // Word timings: the API reports a timepoint for every SSML <mark>, so a mark
-// goes before each word. If a voice rejects marks, the chunk is synthesized
-// from plain text and the words are timed by their share of the characters
-// against the MP3's length (32 kbit/s), which keeps the highlight close enough
-// to follow.
+// goes before each word. Neural2, WaveNet, News, Polyglot and Standard voices
+// honour marks. Studio voices reject them (HTTP 400), and Chirp 3 HD voices
+// accept the SSML but return no timepoints at all (seen 2026-12-07: the
+// highlight drifted behind the voice). Either way the words are then timed by
+// their share of the characters against the MP3's real length, which keeps the
+// highlight close enough to follow, and the voice is remembered so later chunks
+// skip the marks. Prefer a voice that gives timings: the default is Neural2.
 import type { SpeechBoundary } from "./synth";
 
 const ENDPOINT = "https://texttospeech.googleapis.com/v1beta1";
-/** Google's MP3 output is 32 kbit/s constant bitrate. */
-const MP3_BYTES_PER_SECOND = 4000;
 
 export interface GoogleSynthesisOptions {
   apiKey: string;
@@ -93,6 +94,54 @@ export function boundariesFromMarks(
   return out;
 }
 
+const MPEG1_KBPS = [0, 32, 40, 48, 56, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320];
+const MPEG2_KBPS = [0, 8, 16, 24, 32, 40, 48, 56, 64, 80, 96, 112, 128, 144, 160];
+
+/**
+ * Seconds of audio in an MPEG Layer III stream, by walking its frame headers.
+ * Google's bitrate differs by voice family (32 kbit/s for Chirp 3 HD, 64 for
+ * Neural2 and WaveNet), so the byte count alone misjudges the length by half.
+ */
+export function mp3Duration(bytes: Uint8Array): number {
+  let at = 0;
+  let seconds = 0;
+  // Skip an ID3v2 tag if present.
+  if (bytes.length >= 10 && bytes[0] === 0x49 && bytes[1] === 0x44 && bytes[2] === 0x33) {
+    const size = ((bytes[6] ?? 0) << 21) | ((bytes[7] ?? 0) << 14) | ((bytes[8] ?? 0) << 7) | (bytes[9] ?? 0);
+    at = 10 + size;
+  }
+  while (at + 4 <= bytes.length) {
+    const b1 = bytes[at] ?? 0;
+    const b2 = bytes[at + 1] ?? 0;
+    const b3 = bytes[at + 2] ?? 0;
+    const layer = (b2 >> 1) & 3;
+    if (b1 !== 0xff || (b2 & 0xe0) !== 0xe0 || layer !== 1) {
+      at += 1; // not a Layer III header: resync byte by byte
+      continue;
+    }
+    const version = (b2 >> 3) & 3; // 3 = MPEG-1, 2 = MPEG-2, 0 = MPEG-2.5
+    const bitrateIndex = b3 >> 4;
+    const rateIndex = (b3 >> 2) & 3;
+    const padding = (b3 >> 1) & 1;
+    if (version === 1 || bitrateIndex === 0 || bitrateIndex === 15 || rateIndex === 3) {
+      at += 1;
+      continue;
+    }
+    const kbps = (version === 3 ? MPEG1_KBPS : MPEG2_KBPS)[bitrateIndex] ?? 0;
+    const baseRate = [44100, 48000, 32000][rateIndex] ?? 44100;
+    const sampleRate = version === 3 ? baseRate : version === 2 ? baseRate / 2 : baseRate / 4;
+    const samples = version === 3 ? 1152 : 576;
+    const length = Math.floor((samples / 8) * (kbps * 1000) / sampleRate) + padding;
+    if (length <= 4) {
+      at += 1;
+      continue;
+    }
+    seconds += samples / sampleRate;
+    at += length;
+  }
+  return seconds;
+}
+
 /** Word boundaries by share of characters, for voices that give no timepoints. */
 export function estimatedBoundaries(words: readonly MarkedWord[], totalSeconds: number): SpeechBoundary[] {
   const last = words[words.length - 1];
@@ -112,7 +161,7 @@ interface SynthesizeResponse {
   error?: { message?: string; status?: string };
 }
 
-/** Voices that have rejected marks, so later chunks skip straight to plain text. */
+/** Voices that rejected or ignored marks, so later chunks skip straight to plain text. */
 const noMarks = new Set<string>();
 
 async function request(
@@ -166,14 +215,25 @@ export async function synthesizeGoogle(options: GoogleSynthesisOptions): Promise
   }
   const audio = new Uint8Array(Buffer.from(body.audioContent ?? "", "base64"));
   if (audio.length === 0) throw new Error("Google Text-to-Speech returned no audio");
-  const seconds = audio.length / MP3_BYTES_PER_SECOND;
+  // If no frame header parses, guess from the bytes at Neural2's 64 kbit/s.
+  const seconds = mp3Duration(audio) || audio.length / 8000;
+  const timepoints = body.timepoints ?? [];
+  if (marked && timepoints.length === 0 && words.length > 0) {
+    // Chirp 3 HD voices take the SSML but drop the marks: no timings came back.
+    noMarks.add(options.voice);
+    options.warn?.(`voice ${options.voice} gives no word timings; estimating them (Neural2 or WaveNet voices follow the words exactly)`);
+    marked = false;
+  }
   if (options.onBoundary !== undefined) {
-    const boundaries = marked && (body.timepoints?.length ?? 0) > 0
-      ? boundariesFromMarks(words, body.timepoints ?? [], seconds)
-      : estimatedBoundaries(words, seconds);
+    const boundaries = marked ? boundariesFromMarks(words, timepoints, seconds) : estimatedBoundaries(words, seconds);
     for (const boundary of boundaries) options.onBoundary(boundary);
   }
   return audio;
+}
+
+/** Whether a voice family honours SSML marks, from its name. Studio and Chirp do not. */
+export function googleVoiceTimings(voice: string): boolean {
+  return !/-(Chirp|Studio|Journey|Casual)/i.test(voice);
 }
 
 export interface GoogleVoice {

@@ -12,7 +12,7 @@ import {
   listVoices,
   synthesize,
 } from "./synth";
-import { listGoogleVoices, synthesizeGoogle } from "./google";
+import { googleVoiceTimings, listGoogleVoices, synthesizeGoogle } from "./google";
 import type { SynthesizeChunk } from "./audio-job";
 
 /** Frontend listens on this and stops playback. */
@@ -316,7 +316,7 @@ export function chooseEngine(settings: EngineSettings, warn: (message: string) =
   const google = settings.engine === "google" || (settings.engine === "auto" && key !== "");
   if (google && key === "") throw new Error("Google engine selected but no API key is set (bb plugin config read-aloud set googleApiKey <key>)");
   if (google) {
-    const voice = settings.googleVoice.trim() || "en-US-Chirp3-HD-Charon";
+    const voice = settings.googleVoice.trim() || "en-US-Neural2-D";
     return {
       name: "google",
       voice,
@@ -354,8 +354,8 @@ export default async function plugin(bb: BbPluginApi) {
       type: "string",
       label: "Google voice",
       description:
-        'A Google voice name, e.g. en-US-Chirp3-HD-Charon or en-GB-Chirp3-HD-Aoede. Run "bb read-aloud voices" with the Google engine active to list them.',
-      default: "en-US-Chirp3-HD-Charon",
+        'A Google voice name, e.g. en-US-Neural2-D or en-GB-Neural2-B. Neural2, WaveNet, News and Polyglot voices give exact word timings for the highlighting; Chirp 3 HD and Studio voices do not, so their highlight is estimated. Run "bb read-aloud voices" with the Google engine active to list them.',
+      default: "en-US-Neural2-D",
     },
     voice: {
       type: "string",
@@ -590,7 +590,7 @@ export default async function plugin(bb: BbPluginApi) {
             try {
               const rows = (await listGoogleVoices(current.googleApiKey.trim()))
                 .filter((voice) => voice.name.toLowerCase().includes(filter) || voice.languages.some((language) => language.toLowerCase().includes(filter)))
-                .map((voice) => `${voice.name.padEnd(34)} ${voice.gender.padEnd(7)} ${voice.languages.join(", ")}`);
+                .map((voice) => `${voice.name.padEnd(34)} ${voice.gender.padEnd(7)} ${(googleVoiceTimings(voice.name) ? "word timings" : "estimated").padEnd(13)} ${voice.languages.join(", ")}`);
               return { exitCode: 0, stdout: rows.join("\n") || "No matching voices." };
             } catch (cause) {
               return { exitCode: 1, stderr: cause instanceof Error ? cause.message : String(cause) };
