@@ -13,6 +13,8 @@
     "server.ts",
     "synth.ts",
     "endpoints.ts",
+    "google.ts",
+    "google.test.ts",
     "endpoints.test.ts",
     "synthesis.test.ts",
     "routes.test.ts",

@@ -12,6 +12,8 @@ import {
   listVoices,
   synthesize,
 } from "./synth";
+import { listGoogleVoices, synthesizeGoogle } from "./google";
+import type { SynthesizeChunk } from "./audio-job";
 
 /** Frontend listens on this and stops playback. */
 const STOP_CHANNEL = "read-aloud/stop";
@@ -288,13 +290,73 @@ export function chunkForSynthesis(
   return chunks;
 }
 
-/** Pulls just enough of a synthesis to prove the handshake works. */
-async function probeSynthesis(voice: string, rate: string): Promise<void> {
-  for await (const chunk of synthesize({ text: "ok", voice, rate })) { if (chunk.length === 0) throw new Error("Empty speech frame"); }
+/** Pulls just enough of a synthesis to prove the engine works. */
+async function probeSynthesis(engine: Engine): Promise<void> {
+  const controller = new AbortController();
+  for await (const chunk of engine.synthesize("ok", controller.signal, () => {})) { if (chunk.length === 0) throw new Error("Empty speech frame"); }
+}
+
+/** Which speech service a read goes to, and how to call it. */
+interface Engine {
+  name: "microsoft" | "google";
+  voice: string;
+  synthesize: SynthesizeChunk;
+}
+
+interface EngineSettings {
+  engine: string;
+  voice: string;
+  googleVoice: string;
+  googleApiKey: string;
+  rate: string;
+}
+
+export function chooseEngine(settings: EngineSettings, warn: (message: string) => void = () => {}): Engine {
+  const key = settings.googleApiKey.trim();
+  const google = settings.engine === "google" || (settings.engine === "auto" && key !== "");
+  if (google && key === "") throw new Error("Google engine selected but no API key is set (bb plugin config read-aloud set googleApiKey <key>)");
+  if (google) {
+    const voice = settings.googleVoice.trim() || "en-US-Chirp3-HD-Charon";
+    return {
+      name: "google",
+      voice,
+      synthesize: (text, signal, onBoundary) => (async function* () {
+        yield await synthesizeGoogle({ apiKey: key, voice, rate: settings.rate, text, signal, onBoundary, warn });
+      })(),
+    };
+  }
+  return {
+    name: "microsoft",
+    voice: settings.voice,
+    synthesize: (text, signal, onBoundary) => synthesize({ text, voice: settings.voice, rate: settings.rate, signal, onBoundary }),
+  };
 }
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
+    engine: {
+      type: "select",
+      label: "Speech engine",
+      description:
+        '"auto" uses Google Cloud Text-to-Speech when a Google API key is set, otherwise Microsoft\'s free Edge voices. Google is official and reliable; the Microsoft route is unofficial and refuses connections at times.',
+      options: ["auto", "google", "microsoft"],
+      default: "auto",
+    },
+    googleApiKey: {
+      type: "string",
+      label: "Google API key",
+      description:
+        "An API key for a Google Cloud project with the Cloud Text-to-Speech API enabled. Stored as a secret. Set with: bb plugin config read-aloud set googleApiKey <key>",
+      default: "",
+      secret: true,
+    },
+    googleVoice: {
+      type: "string",
+      label: "Google voice",
+      description:
+        'A Google voice name, e.g. en-US-Chirp3-HD-Charon or en-GB-Chirp3-HD-Aoede. Run "bb read-aloud voices" with the Google engine active to list them.',
+      default: "en-US-Chirp3-HD-Charon",
+    },
     voice: {
       type: "string",
       label: "Voice",
@@ -361,18 +423,18 @@ export default async function plugin(bb: BbPluginApi) {
 
   bb.rpc.register(rpcContract, {
     status: async () => {
-      const { voice, rate } = await settings.get();
+      const engine = chooseEngine(await settings.get());
       try {
-        await probeSynthesis(voice, rate);
+        await probeSynthesis(engine);
         return {
           ready: true,
-          voice,
-          detail: `synthesis reachable (client ${activeClientVersion()})`,
+          voice: engine.voice,
+          detail: engine.name === "google" ? "Google Text-to-Speech reachable" : `synthesis reachable (client ${activeClientVersion()})`,
         };
       } catch (cause) {
         return {
           ready: false,
-          voice,
+          voice: engine.voice,
           detail:
             cause instanceof Error
               ? `synthesis failed: ${cause.message}`
@@ -402,10 +464,9 @@ export default async function plugin(bb: BbPluginApi) {
 
       sweepJobs();
       const id = randomUUID();
-      const { voice, rate } = await settings.get();
-      const job = new AudioJob(chunkForSynthesis(text),
-        (text, signal, onBoundary) => synthesize({ text, voice, rate, signal, onBoundary }),
-        (message) => { bb.log.warn(`read ${id}: ${message}`); });
+      const warn = (message: string) => { bb.log.warn(`read ${id}: ${message}`); };
+      const engine = chooseEngine(await settings.get(), warn);
+      const job = new AudioJob(chunkForSynthesis(text), engine.synthesize, warn);
       jobs.set(id, job);
       sweepJobs();
       bb.log.info(`read ${id}: prepared ${job.texts.length} chunks, ${text.length} characters`);
@@ -499,16 +560,17 @@ export default async function plugin(bb: BbPluginApi) {
       const [command, ...args] = argv;
       switch (command) {
         case "status": {
-          const { voice, rate } = await settings.get();
+          const current = await settings.get();
+          const engine = chooseEngine(current);
           try {
-            await probeSynthesis(voice, rate);
+            await probeSynthesis(engine);
             return {
               exitCode: 0,
               stdout: [
-                "synthesis: reachable (native, no external binary)",
-                `voice:     ${voice}`,
-                `rate:      ${rate || "(natural)"}`,
-                `client:    ${activeClientVersion()}${initial.clientVersion.trim() === "" ? " (negotiated)" : " (pinned)"}`,
+                engine.name === "google" ? "engine:    Google Cloud Text-to-Speech (reachable)" : "engine:    Microsoft Edge voices (reachable, unofficial)",
+                `voice:     ${engine.voice}`,
+                `rate:      ${current.rate || "(natural)"}`,
+                ...(engine.name === "google" ? [] : [`client:    ${activeClientVersion()}${initial.clientVersion.trim() === "" ? " (negotiated)" : " (pinned)"}`]),
               ].join("\n"),
             };
           } catch (cause) {
@@ -523,6 +585,17 @@ export default async function plugin(bb: BbPluginApi) {
         }
         case "voices": {
           const filter = (args[0] ?? "en-").toLowerCase();
+          const current = await settings.get();
+          if (chooseEngine(current).name === "google") {
+            try {
+              const rows = (await listGoogleVoices(current.googleApiKey.trim()))
+                .filter((voice) => voice.name.toLowerCase().includes(filter) || voice.languages.some((language) => language.toLowerCase().includes(filter)))
+                .map((voice) => `${voice.name.padEnd(34)} ${voice.gender.padEnd(7)} ${voice.languages.join(", ")}`);
+              return { exitCode: 0, stdout: rows.join("\n") || "No matching voices." };
+            } catch (cause) {
+              return { exitCode: 1, stderr: cause instanceof Error ? cause.message : String(cause) };
+            }
+          }
           try {
             const voices = await listVoices();
             const rows = voices

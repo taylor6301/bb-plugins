@@ -29,6 +29,9 @@ bb read-aloud voices en-GB     # filter the live voice catalog
 
 | Setting | Default | Notes |
 | --- | --- | --- |
+| Speech engine | `auto` | `auto` uses Google when a Google API key is set, otherwise Microsoft; or force `google` / `microsoft` |
+| Google API key | *(empty)* | Secret. `bb plugin config read-aloud set googleApiKey <key>` |
+| Google voice | `en-US-Chirp3-HD-Charon` | Any Google voice name; `bb read-aloud voices` lists them when Google is active |
 | Voice | `en-US-AndrewMultilingualNeural` | Any Microsoft neural voice |
 | Rate | `+8%` | **Synthesis** speed, baked into the audio |
 | Code blocks | `describe` | `describe` names the language and line count; `read` speaks it verbatim; `skip` stays silent |
@@ -37,6 +40,24 @@ bb read-aloud voices en-GB     # filter the live voice catalog
 Playback speed is separate and lives in `localStorage`: it is a per-device UI
 preference you change mid-sentence, whereas plugin settings are server-side,
 global, and read once per load.
+
+## Google Cloud Text-to-Speech
+
+Microsoft's Edge voices come through an unofficial endpoint that can refuse
+connections (seen at about half of all attempts on 2026-12-06). Google's
+Cloud Text-to-Speech is official, with a free allowance of a million
+characters a month on its Neural2 and Chirp 3 HD voices.
+
+1. In a Google Cloud project, enable the **Cloud Text-to-Speech API** and
+   create an **API key** restricted to that API.
+2. `bb plugin config read-aloud set googleApiKey <key>` (stored as a secret,
+   never sent to the browser).
+3. `bb read-aloud status` should say the Google engine is reachable;
+   `bb read-aloud voices en-GB` lists voices.
+
+Each chunk is one request returning the whole MP3. Word timings for the
+highlighting come from an SSML `<mark>` before every word; if a voice rejects
+marks, words are timed by their share of the characters instead.
 
 ## How it works
 
