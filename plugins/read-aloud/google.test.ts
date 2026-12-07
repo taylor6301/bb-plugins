@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { boundariesFromMarks, estimatedBoundaries, languageOf, markedSsml, speakingRate, synthesizeGoogle } from "./google";
+import { boundariesFromMarks, estimatedBoundaries, googleVoiceTimings, languageOf, markedSsml, mp3Duration, speakingRate, synthesizeGoogle } from "./google";
 
 describe("Google engine", () => {
   it("turns the rate setting into a speaking rate", () => {
@@ -53,5 +53,46 @@ describe("Google engine", () => {
     // The refusal is remembered for that voice.
     await synthesizeGoogle({ apiKey: "k", voice: "en-US-Test-Voice", text: "Again", fetcher });
     expect(calls).toEqual(["ssml", "text", "text"]);
+  });
+
+  it("estimates the words and remembers the voice when marks come back without timepoints", async () => {
+    const audio = Buffer.from([1, 2, 3, 4]).toString("base64");
+    const calls: string[] = [];
+    const fetcher = vi.fn(async (_url: string | URL | Request, init?: RequestInit) => {
+      const body = JSON.parse(String(init?.body)) as { input: { ssml?: string; text?: string } };
+      calls.push(body.input.ssml !== undefined ? "ssml" : "text");
+      return new Response(JSON.stringify({ audioContent: audio }), { status: 200 });
+    }) as unknown as typeof fetch;
+    const warnings: string[] = [];
+    const seen: string[] = [];
+    await synthesizeGoogle({ apiKey: "k", voice: "en-US-Chirp3-HD-Test", text: "Hi there", fetcher, onBoundary: (b) => { seen.push(b.text); }, warn: (m) => { warnings.push(m); } });
+    expect(seen).toEqual(["Hi", "there"]);
+    expect(warnings).toHaveLength(1);
+    expect(warnings[0]).toContain("no word timings");
+    await synthesizeGoogle({ apiKey: "k", voice: "en-US-Chirp3-HD-Test", text: "Again", fetcher });
+    expect(calls).toEqual(["ssml", "text"]);
+  });
+
+  it("measures MP3 length from its frames, whatever the bitrate", () => {
+    // One MPEG-2 Layer III frame, 24 kHz: 576 samples = 24 ms.
+    const frame = (kbps: 32 | 64): number[] => {
+      const length = Math.floor((576 / 8) * (kbps * 1000) / 24000);
+      const bitrateIndex = kbps === 32 ? 4 : 8;
+      const header = [0xff, 0xf3, (bitrateIndex << 4) | (1 << 2), 0xc4];
+      return [...header, ...new Array<number>(length - 4).fill(0)];
+    };
+    const slow = new Uint8Array([...frame(32), ...frame(32), ...frame(32)]);
+    const fast = new Uint8Array([...frame(64), ...frame(64), ...frame(64)]);
+    expect(fast.length).toBe(slow.length * 2);
+    expect(mp3Duration(slow)).toBeCloseTo(0.072, 5);
+    expect(mp3Duration(fast)).toBeCloseTo(0.072, 5);
+    expect(mp3Duration(new Uint8Array([0, 1, 2]))).toBe(0);
+  });
+
+  it("knows which voice families give word timings", () => {
+    expect(googleVoiceTimings("en-US-Neural2-D")).toBe(true);
+    expect(googleVoiceTimings("en-GB-Wavenet-B")).toBe(true);
+    expect(googleVoiceTimings("en-US-Chirp3-HD-Charon")).toBe(false);
+    expect(googleVoiceTimings("en-GB-Studio-B")).toBe(false);
   });
 });

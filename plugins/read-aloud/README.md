@@ -31,7 +31,7 @@ bb read-aloud voices en-GB     # filter the live voice catalog
 | --- | --- | --- |
 | Speech engine | `auto` | `auto` uses Google when a Google API key is set, otherwise Microsoft; or force `google` / `microsoft` |
 | Google API key | *(empty)* | Secret. `bb plugin config read-aloud set googleApiKey <key>` |
-| Google voice | `en-US-Chirp3-HD-Charon` | Any Google voice name; `bb read-aloud voices` lists them when Google is active |
+| Google voice | `en-US-Neural2-D` | Any Google voice name; `bb read-aloud voices` lists them when Google is active, with whether each gives word timings |
 | Voice | `en-US-AndrewMultilingualNeural` | Any Microsoft neural voice |
 | Rate | `+8%` | **Synthesis** speed, baked into the audio |
 | Code blocks | `describe` | `describe` names the language and line count; `read` speaks it verbatim; `skip` stays silent |
@@ -56,8 +56,12 @@ characters a month on its Neural2 and Chirp 3 HD voices.
    `bb read-aloud voices en-GB` lists voices.
 
 Each chunk is one request returning the whole MP3. Word timings for the
-highlighting come from an SSML `<mark>` before every word; if a voice rejects
-marks, words are timed by their share of the characters instead.
+highlighting come from an SSML `<mark>` before every word. Neural2, WaveNet,
+News and Polyglot voices report them exactly. Studio voices reject marks and
+Chirp 3 HD voices accept the SSML but return no timepoints, so with those the
+words are timed by their share of the characters against the MP3's real length
+(parsed from its frames: Chirp is 32 kbit/s, Neural2 is 64) and the highlight
+drifts a little. Pick a Neural2 voice if the highlight matters.
 
 ## How it works
 
